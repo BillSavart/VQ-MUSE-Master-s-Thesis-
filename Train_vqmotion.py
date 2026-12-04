@@ -1,4 +1,4 @@
-import os, argparse, shutil
+import os, argparse, shutil, copy, random
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 import torch
 import numpy as np
@@ -41,6 +41,59 @@ class TaskRatioSampler(Sampler):
 
     def __len__(self):
         return self.num_samples
+
+
+class LengthBucketBatchSampler(Sampler):
+    """data.dynamic_length: batches of similar length. Indices come from `index_sampler` (for training a
+    TaskRatioSampler, so the edit ratio still applies), are sorted by length within chunks of `bucket_batches`
+    batches, and cut into batches of at most `batch_size` samples and `max_frames` padded frames; the batches are
+    shuffled. Without an index sampler every item is used once (validation), in a fixed order."""
+
+    def __init__(self, frames, batch_size, max_frames, index_sampler=None, multiple=32, bucket_batches=100, seed=0):
+        self.frames = np.asarray(frames, dtype=np.int64)
+        self.batch_size, self.max_frames, self.multiple = int(batch_size), int(max_frames), int(multiple)
+        self.index_sampler = index_sampler
+        self.bucket_batches = int(bucket_batches)
+        self.rng = random.Random(seed)
+        self.fixed = None if index_sampler is not None else self._group(np.arange(len(self.frames)))
+        self.n_batches = len(self.fixed) if self.fixed is not None else len(self._group(self._indices()))
+
+    @property
+    def edit_ratio(self):
+        return self.index_sampler.edit_ratio
+
+    def set_edit_ratio(self, edit_ratio):
+        self.index_sampler.set_edit_ratio(edit_ratio)
+
+    def _indices(self):
+        return np.asarray(list(iter(self.index_sampler)), dtype=np.int64)
+
+    def _group(self, idx):
+        batches = []
+        chunk = self.batch_size * self.bucket_batches
+        for start in range(0, len(idx), chunk):
+            part = idx[start:start + chunk]
+            part = part[np.argsort(self.frames[part], kind="stable")]
+            cur, cur_max = [], 0
+            for i in part:
+                f = int(np.ceil(self.frames[i] / self.multiple) * self.multiple)
+                new_max = max(cur_max, f)
+                if cur and (len(cur) >= self.batch_size or new_max * (len(cur) + 1) > self.max_frames):
+                    batches.append(cur)
+                    cur, new_max = [], f
+                cur.append(int(i))
+                cur_max = new_max
+            if cur:
+                batches.append(cur)
+        self.rng.shuffle(batches)
+        return batches
+
+    def __iter__(self):
+        batches = self.fixed if self.fixed is not None else self._group(self._indices())
+        return iter(batches)
+
+    def __len__(self):
+        return self.n_batches
 
 
 def copy_runtime_training_overrides(saved_cfg, runtime_cfg):
@@ -245,7 +298,7 @@ if __name__ == '__main__':
     trainer = VQMotionTrainer(cfg, vq_model=vq_model, vqmotion_model=vqmotion_model, eval_wrapper=eval_wrapper,
                               edit_eval_wrapper=edit_eval_wrapper, device=device, resume_ckpt=args.OnGoing_model)
 
-    from dataset.HumanML3D_dataset import HML3DMotionEditDataset, Text2MotionDatasetEval, collate_fn
+    from dataset.HumanML3D_dataset import HML3DMotionEditDataset, Text2MotionDatasetEval, collate_fn, make_collate_fn_dynamic
     from utils.word_vectorizer import WordVectorizer
     hml3d_opt.root_dir = cfg.data.root_dir
     hml3d_opt.max_motion_length = cfg.data.max_motion_length
@@ -254,13 +307,21 @@ if __name__ == '__main__':
     hml3d_opt.joint_dir = pjoin(cfg.data.root_dir, "HumanML3D", "new_joints")
     hml3d_opt.text_dir = pjoin(cfg.data.root_dir, "HumanML3D", "texts")
     hml3d_opt.motionfix_start_id = getattr(cfg.data, "motionfix_start_id", 400000)
+    dynamic = bool(getattr(cfg.data, "dynamic_length", False))
+    hml3d_opt.dynamic_length = dynamic
+    hml3d_opt.min_motion_length = int(getattr(cfg.data, "min_motion_length", 40))
+    # text-to-motion evaluation keeps HumanML3D's fixed padding
+    gen_opt = copy.copy(hml3d_opt)
+    gen_opt.max_motion_length = int(getattr(cfg.data, "gen_max_motion_length", cfg.data.max_motion_length))
     w_vectorizer = WordVectorizer('./glove', 'our_vab')
     train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split)
     val_dataset   = HML3DMotionEditDataset(hml3d_opt, mean, std, val_split, w_vectorizer=w_vectorizer)
     edit_eval_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, edit_eval_split, w_vectorizer=w_vectorizer)
-    gen_eval_dataset = Text2MotionDatasetEval(hml3d_opt, mean, std, gen_eval_split, w_vectorizer)
+    gen_eval_dataset = Text2MotionDatasetEval(gen_opt, mean, std, gen_eval_split, w_vectorizer)
 
-    loader_collate_fn = collate_fn
+    pad_multiple = int(getattr(cfg.data, "pad_multiple", 32))
+    loader_collate_fn = make_collate_fn_dynamic(pad_multiple) if dynamic else collate_fn
+    max_frames = int(getattr(cfg.training, "max_frames_per_batch", cfg.training.batch_size * cfg.data.max_motion_length))
 
     # task mix, keep gen dominant for regularization
     is_edit = train_dataset.get_task_flags()
@@ -271,12 +332,23 @@ if __name__ == '__main__':
         edit_ratio = min(max(edit_ratio, 0.0), 1.0)
         print(f"task sample ratio: gen {1.0 - edit_ratio:.2f}, edit {edit_ratio:.2f}")
         train_sampler = TaskRatioSampler(is_edit, num_samples=len(is_edit), edit_ratio=edit_ratio, replacement=True)
-        train_loader = DataLoader(train_dataset, batch_size=cfg.training.batch_size, drop_last=True, num_workers=8, sampler=train_sampler, pin_memory=True, collate_fn=loader_collate_fn)
+        if dynamic:
+            frames = [train_dataset.item_frames(i) for i in range(len(train_dataset))]
+            train_batches = LengthBucketBatchSampler(frames, cfg.training.batch_size, max_frames, index_sampler=train_sampler,
+                                                     multiple=pad_multiple, seed=cfg.exp.seed)
+            train_loader = DataLoader(train_dataset, batch_sampler=train_batches, num_workers=8, pin_memory=True, collate_fn=loader_collate_fn)
+        else:
+            train_loader = DataLoader(train_dataset, batch_size=cfg.training.batch_size, drop_last=True, num_workers=8, sampler=train_sampler, pin_memory=True, collate_fn=loader_collate_fn)
     else:
         train_loader = DataLoader(train_dataset, batch_size=cfg.training.batch_size, drop_last=True, num_workers=8, shuffle=True, pin_memory=True, collate_fn=loader_collate_fn)
-    val_loader = DataLoader(val_dataset, batch_size=cfg.training.batch_size, drop_last=True, num_workers=8, shuffle=True, pin_memory=True, collate_fn=loader_collate_fn)
+    if dynamic:
+        frames = [val_dataset.item_frames(i) for i in range(len(val_dataset))]
+        val_batches = LengthBucketBatchSampler(frames, cfg.training.batch_size, max_frames, multiple=pad_multiple, seed=cfg.exp.seed)
+        val_loader = DataLoader(val_dataset, batch_sampler=val_batches, num_workers=8, pin_memory=True, collate_fn=loader_collate_fn)
+    else:
+        val_loader = DataLoader(val_dataset, batch_size=cfg.training.batch_size, drop_last=True, num_workers=8, shuffle=True, pin_memory=True, collate_fn=loader_collate_fn)
     # batch 32 = MotionFix batch-protocol pool for edit G2T/G2S retrieval
     eval_loader = DataLoader(edit_eval_dataset, batch_size=32, drop_last=False, num_workers=8, shuffle=False, pin_memory=True, collate_fn=loader_collate_fn)
-    gen_eval_loader = DataLoader(gen_eval_dataset, batch_size=cfg.inference.matching_pool_size, drop_last=True, num_workers=8, shuffle=True, pin_memory=True, collate_fn=loader_collate_fn)
+    gen_eval_loader = DataLoader(gen_eval_dataset, batch_size=cfg.inference.matching_pool_size, drop_last=True, num_workers=8, shuffle=True, pin_memory=True, collate_fn=collate_fn)
 
     trainer.train(train_loader=train_loader, val_loader=val_loader, eval_loader=eval_loader, gen_eval_loader=gen_eval_loader)

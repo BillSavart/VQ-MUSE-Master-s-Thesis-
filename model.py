@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch.distributions.categorical import Categorical
 from SnapMogen_model.encode_text import T5TextEncoder
 from SnapMogen_model.transformer.tools import *
-from Adaln_encoder import AdaLN_Encoder, AdaLN_ControlBranch
+from Adaln_encoder import AdaLN_Encoder, AdaLN_ControlBranch, apply_rope, rope_cos_sin
 
 '''
 Most of codes in our VAModel were borrowed from SnapMogen's Momask transformer, viewing details in https://github.com/snap-research/SnapMoGen/blob/main/model/transformer/transformer.py#L141
@@ -83,7 +83,7 @@ class Cross_attention(nn.Module):
             nn.Dropout(dropout_rate),
         )
         
-    def forward(self, q_input, kv_input, key_padding_mask=None):
+    def forward(self, q_input, kv_input, key_padding_mask=None, q_rope=None, k_rope=None):
         B, seq_len, _ = q_input.shape
         residual = q_input
         q_norm = self.Qnorm(q_input)
@@ -93,6 +93,10 @@ class Cross_attention(nn.Module):
         k, v = kv.chunk(2, dim=-1)
         k = k.view(B, -1, self.head_num, self.head_size).transpose(1, 2) 
         v = v.view(B, -1, self.head_num, self.head_size).transpose(1, 2)
+        if q_rope is not None:
+            q = apply_rope(q, q_rope)
+        if k_rope is not None:
+            k = apply_rope(k, k_rope)
         
         attn_mask = None
         if key_padding_mask is not None:
@@ -145,6 +149,22 @@ class VQMotion(nn.Module):
         self.mask_ratio_hi = float(getattr(cfg.training, "mask_hi", 1.0))
         self.mask_ratio_schedule = getattr(cfg.training, "mask_schedule", "cosine")
         self.use_abs_pe = getattr(cfg.model, "use_abs_pe", False)
+        # 'abs' (released model): sinusoidal position over the concatenated scale tokens, which ties the model to
+        # one padded length. 'rope': rotary positions on each token's time (aligned across scales, and between
+        # source and target in source cross attention; MotionLab's Aligned ROPE), so the length can vary by batch.
+        self.pos_encoding = str(getattr(cfg.model, "pos_encoding", "abs")).lower()
+        if self.pos_encoding not in {"abs", "rope"}:
+            raise ValueError(f"Unsupported model.pos_encoding={self.pos_encoding!r}; expected 'abs' or 'rope'.")
+        if self.pos_encoding == "rope":
+            self.use_abs_pe = False
+        self.rope_base = float(getattr(cfg.model, "rope_base", 10000.0))
+        self._rope = None
+        self._rope_cache = {}
+        # Time-of-arrival encoding scale: the released model used full_length (49 tokens = 196 frames).
+        # Keeping it fixed keeps that encoding the same when the token length changes per batch.
+        self.toa_length = float(getattr(cfg.model, "toa_length", full_length))
+        # Per-batch token length (data.dynamic_length): set_length() is called from the input shapes.
+        self.dynamic_length = bool(getattr(cfg.data, "dynamic_length", False))
         init_std = math.sqrt(1 / self.latent_dim / 3) # init std
         self.noise_schedule = cosine_schedule # for cosine reduction, using on generation masking
 
@@ -309,9 +329,34 @@ class VQMotion(nn.Module):
         B = len(mlens)
         t = torch.arange(max_len, device=mlens.device).unsqueeze(0).expand(B, max_len) # [0, 1, 2, 3,..., max_len - 1]
         T = mlens.unsqueeze(1).expand(B, max_len) # [max_len, max_len, max_len, ..., max_len]
-        t_progress = (t / (T - 1 + 1e-4)) * self.full_length
+        t_progress = (t / (T - 1 + 1e-4)) * self.toa_length
         torch.clamp_min_(t_progress, 0.)
         return self.sinusoidal_encoding(t_progress)
+
+    def set_length(self, full_length):
+        """Use full_length tokens at the finest scale (patch sizes follow). Only for data.dynamic_length."""
+        full_length = int(full_length)
+        if full_length != self.full_length:
+            if not self.dynamic_length:
+                raise ValueError(f"token length {full_length} != {self.full_length}; set data.dynamic_length")
+            self.full_length = full_length
+            self.patch_sizes = [int(full_length // scale) for scale in self.scales]
+
+    def token_times(self, device):
+        """Time of each flattened multi-scale token in finest-token units: the centre of the span it covers."""
+        return torch.cat([torch.arange(ps, device=device, dtype=torch.float32) * scale + (scale - 1) / 2.0
+                          for scale, ps in zip(self.scales, self.patch_sizes)])
+
+    def get_rope(self, device):
+        if self.pos_encoding != "rope":
+            return None
+        key = (tuple(self.patch_sizes), str(device))
+        if key not in self._rope_cache:
+            if len(self._rope_cache) > 64:
+                self._rope_cache.clear()
+            head_dim = self.latent_dim // self.cfg.model.n_heads
+            self._rope_cache[key] = rope_cos_sin(self.token_times(device), head_dim, self.rope_base)
+        return self._rope_cache[key]
 
     def timestep_embed(self, t):
         # t: mask ratio
@@ -326,7 +371,9 @@ class VQMotion(nn.Module):
         if self.cfg.model.use_toa_pe:
             motion_tokens = motion_tokens + relative_pe  # add relative positional embedding 
         if self.cfg.model.use_lvl_pe:
-            motion_tokens = motion_tokens + self.lvl_embed(self.lvl_1L).unsqueeze(0)   # add scale embedding
+            lvl = torch.cat([torch.full((ps,), i, dtype=torch.long, device=motion_tokens.device)
+                             for i, ps in enumerate(self.patch_sizes)])
+            motion_tokens = motion_tokens + self.lvl_embed(lvl).unsqueeze(0)   # add scale embedding
         return motion_tokens
 
     def prepare_motion_ids(self, motion_input, m_lens):
@@ -370,7 +417,7 @@ class VQMotion(nn.Module):
             return None
         return self.control_encoder(
             transformer_input, aligned_source, cond=text_cross,
-            padding_mask=padding_mask,
+            padding_mask=padding_mask, rope=self._rope,
         )
 
     def set_vq_codebook(self, codebook):
@@ -560,7 +607,7 @@ class VQMotion(nn.Module):
 
         delta_residuals, delta_hiddens = self.delta_encoder(
             transformer_input, delta_control, cond=text_cross,
-            padding_mask=padding_mask, return_hiddens=True
+            padding_mask=padding_mask, return_hiddens=True, rope=self._rope
         )
 
         pred_z = None
@@ -663,7 +710,7 @@ class VQMotion(nn.Module):
 
         def run_text_branch(cond_tokens, cond_mask):
             text_cross = self.text_cross(mm, cond_tokens, cond_mask)
-            source_cross = self.source_cross(text_cross, st, sm)
+            source_cross = self.source_cross(text_cross, st, sm, q_rope=self._rope, k_rope=self._rope)
             source_cross = torch.where(sp, source_cross, text_cross)
             transformer_input = mm + source_cross
             control_residuals = self.run_source_control(
@@ -679,7 +726,8 @@ class VQMotion(nn.Module):
                 control_residuals=control_residuals,
                 control_gate=ae.float(),
                 delta_residuals=delta_residuals,
-                delta_gate=ae.float() * self.delta_beta
+                delta_gate=ae.float() * self.delta_beta,
+                rope=self._rope
             )
             return self.apply_vq_delta_logits(self.output_process(output), latent_res_logits)
 
@@ -851,6 +899,9 @@ class VQMotion(nn.Module):
                 same_src_text=None, same_src_flag=None,
                 same_target_input=None, same_m_lens=None):
         # target/source input are both multi-scale VQ ids
+        if self.dynamic_length:
+            self.set_length(target_input[-1].shape[1])
+        self._rope = self.get_rope(target_input[-1].device)
         target_ids, target_mask, time_to_arrival_pe = self.prepare_motion_ids(target_input, m_lens)
         same_target_ids, same_target_mask = None, None
         if same_target_input is not None and same_m_lens is not None:
@@ -942,7 +993,7 @@ class VQMotion(nn.Module):
 
         # CA Stack
         text_cross = self.text_cross(masked_motion_tokens, text_tokens, text_mask)
-        source_cross = self.source_cross(text_cross, source_tokens, source_mask)
+        source_cross = self.source_cross(text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=self._rope)
         source_cross = torch.where(source_present, source_cross, text_cross)
         transformer_input = masked_motion_tokens + source_cross
 
@@ -965,7 +1016,8 @@ class VQMotion(nn.Module):
             control_residuals=control_residuals,
             control_gate=source_present.float(),
             delta_residuals=delta_residuals,
-            delta_gate=active_edit.float() * self.delta_beta
+            delta_gate=active_edit.float() * self.delta_beta,
+            rope=self._rope
         )
         raw_logits = self.output_process(output)
         logits = self.apply_vq_delta_logits(raw_logits, latent_res_logits)
@@ -987,7 +1039,7 @@ class VQMotion(nn.Module):
             with torch.no_grad():
                 null_text = self.null_text_embed.expand_as(text_tokens)
                 null_text_cross = self.text_cross(masked_motion_tokens, null_text, text_mask)
-                null_source_cross = self.source_cross(null_text_cross, source_tokens, source_mask)
+                null_source_cross = self.source_cross(null_text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=self._rope)
                 null_source_cross = torch.where(source_present, null_source_cross, null_text_cross)
                 null_transformer_input = masked_motion_tokens + null_source_cross
                 null_control_residuals = self.run_source_control(
@@ -999,7 +1051,8 @@ class VQMotion(nn.Module):
                     cond=null_text_cross,
                     padding_mask=~target_mask,
                     control_residuals=null_control_residuals,
-                    control_gate=source_present.float()
+                    control_gate=source_present.float(),
+                    rope=self._rope
                 )
                 null_logits = self.output_process(null_output)
             null_gain_loss, null_gain_gap = self.null_error_gain_loss(
@@ -1073,7 +1126,7 @@ class VQMotion(nn.Module):
 
         # HML-1 style CA
         text_cross = self.text_cross(input_motion_embs, input_text_embs, input_text_mask)
-        source_cross = self.source_cross(text_cross, source_tokens, input_source_mask)
+        source_cross = self.source_cross(text_cross, source_tokens, input_source_mask, q_rope=self._rope, k_rope=self._rope)
         source_cross = torch.where(input_has_source, source_cross, text_cross)
         transformer_input = input_motion_embs + source_cross
 
@@ -1096,7 +1149,8 @@ class VQMotion(nn.Module):
             control_residuals=control_residuals,
             control_gate=input_has_source.float(),
             delta_residuals=delta_residuals,
-            delta_gate=active_edit.float() * self.delta_beta
+            delta_gate=active_edit.float() * self.delta_beta,
+            rope=self._rope
         )
         output_logits = self.output_process(output) # [B, L, dim] -> [B, dim, L]
         output_logits = self.apply_vq_delta_logits(output_logits, latent_res_logits)
@@ -1131,6 +1185,13 @@ class VQMotion(nn.Module):
         text_mask = text_mask.bool()
         text_cfg_mask = self.CFG_mask(text_tokens, t_drop)
         text_tokens = torch.where(text_cfg_mask,  self.null_text_embed, text_tokens)
+
+        if self.dynamic_length:
+            if source_input is not None:
+                self.set_length(source_input[-1].shape[1])
+            else:
+                self.set_length(int(math.ceil(float(m_lens.max()) / 8.0)) * 8)
+        self._rope = self.get_rope(device)
 
         # optional source ids
         if source_input is None:

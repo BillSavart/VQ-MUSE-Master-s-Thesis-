@@ -1,5 +1,21 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+
+
+def rope_cos_sin(pos, dim, base=10000.0):
+    """Rotary position tables for token positions pos [L] (float) -> cos, sin [L, dim // 2]."""
+    inv = 1.0 / (base ** (torch.arange(0, dim, 2, device=pos.device, dtype=torch.float32) / dim))
+    ang = pos.float().unsqueeze(-1) * inv
+    return torch.cos(ang), torch.sin(ang)
+
+
+def apply_rope(x, rope):
+    """Rotate channel pairs of x [B, H, L, D] by the positions behind rope = (cos, sin), each [L, D // 2]."""
+    cos, sin = rope
+    x1, x2 = x[..., 0::2].float(), x[..., 1::2].float()
+    out = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1)
+    return out.flatten(-2).type_as(x)
 
 
 class AdaLN_Block(nn.Module):
@@ -28,7 +44,18 @@ class AdaLN_Block(nn.Module):
         nn.init.normal_(self.adaln_proj[-1].weight, mean=0.0, std=0.02)
         nn.init.zeros_(self.adaln_proj[-1].bias)
 
-    def forward(self, input, cond, padding_mask):
+    def rope_attention(self, x, padding_mask, rope):
+        """Self-attention with the same weights as self.attn, rotary positions applied to queries and keys."""
+        B, L, D = x.shape
+        H = self.attn.num_heads
+        q, k, v = F.linear(x, self.attn.in_proj_weight, self.attn.in_proj_bias).view(B, L, 3, H, D // H).permute(2, 0, 3, 1, 4)
+        q, k = apply_rope(q, rope), apply_rope(k, rope)
+        keep = None if padding_mask is None else (~padding_mask.bool()).view(B, 1, 1, L)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=keep,
+                                             dropout_p=self.attn.dropout if self.training else 0.0)
+        return self.attn.out_proj(out.transpose(1, 2).reshape(B, L, D))
+
+    def forward(self, input, cond, padding_mask, rope=None):
         # input = [B, L, D]
         # genearted nomalization factor: beta & gemma
         scale_shift = self.adaln_proj(cond)
@@ -38,11 +65,14 @@ class AdaLN_Block(nn.Module):
         input_norm = self.norm1(input)
         input_modulated = input_norm * (1 + gamma_1) + beta_1 
         
-        attn_out, _ = self.attn(query=input_modulated, 
-                                key=input_modulated, 
-                                value=input_modulated, 
-                                key_padding_mask=padding_mask,
-                                need_weights=False)
+        if rope is not None:
+            attn_out = self.rope_attention(input_modulated, padding_mask, rope)
+        else:
+            attn_out, _ = self.attn(query=input_modulated, 
+                                    key=input_modulated, 
+                                    value=input_modulated, 
+                                    key_padding_mask=padding_mask,
+                                    need_weights=False)
         input = input + alpha_1 * attn_out
         
         #  Feed Forward
@@ -73,12 +103,12 @@ class AdaLN_ControlBranch(nn.Module):
             nn.init.zeros_(proj.weight)
             nn.init.zeros_(proj.bias)
 
-    def forward(self, x, control, cond, padding_mask=None, return_hiddens=False):
+    def forward(self, x, control, cond, padding_mask=None, return_hiddens=False, rope=None):
         c = x + self.zero_in(control)
         residuals = []
         hiddens = []
         for layer, zero_proj in zip(self.layers, self.zero_projs):
-            c = layer(c, cond, padding_mask)
+            c = layer(c, cond, padding_mask, rope=rope)
             residuals.append(zero_proj(c))
             hiddens.append(c)
         if return_hiddens:
@@ -102,7 +132,7 @@ class AdaLN_Encoder(nn.Module):
         nn.init.zeros_(self.final_adaln_proj[-1].bias)
 
     def forward(self, x, cond, padding_mask=None, control_residuals=None, control_gate=None,
-                delta_residuals=None, delta_gate=None):
+                delta_residuals=None, delta_gate=None, rope=None):
         """
         x: [B, L, model_dim] -> 純動作特徵 (masked_motion_tokens)
         cond: [B, L, cond_dim] -> 融合後的 Text+Video 條件特徵 (cond_fused)
@@ -110,7 +140,7 @@ class AdaLN_Encoder(nn.Module):
         control_gate: [B, 1, 1], 1 for edit samples, 0 keeps gen samples structurally untouched
         """
         for i, layer in enumerate(self.layers):
-            x = layer(x, cond, padding_mask)
+            x = layer(x, cond, padding_mask, rope=rope)
             if control_residuals is not None:
                 r = control_residuals[i]
                 if control_gate is not None:

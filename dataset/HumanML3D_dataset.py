@@ -13,6 +13,25 @@ def collate_fn(batch):
     batch.sort(key=lambda x: x[3], reverse=True)
     return default_collate(batch)
 
+
+def make_collate_fn_dynamic(multiple=32, motion_slots=(1, 2, 8)):
+    """Collate for data.dynamic_length: pad the motions of a batch (source, target, same-source target) with zeros
+    to the batch's longest, rounded up to `multiple` frames (32 = 8 tokens, so every VQ scale divides evenly)."""
+    def collate(batch):
+        longest = max(len(item[i]) for item in batch for i in motion_slots)
+        T = int(np.ceil(longest / multiple) * multiple)
+        padded = []
+        for item in batch:
+            item = list(item)
+            for i in motion_slots:
+                m = item[i]
+                if len(m) < T:
+                    item[i] = np.concatenate([m, np.zeros((T - len(m), m.shape[1]), dtype=m.dtype)], axis=0)
+            padded.append(tuple(item))
+        padded.sort(key=lambda x: x[3], reverse=True)
+        return default_collate(padded)
+    return collate
+
 class MotionDataset(data.Dataset):
     def __init__(self, opt, mean, std, split_file):
         self.opt = opt
@@ -367,6 +386,10 @@ class HML3DMotionEditDataset(data.Dataset):
         self.opt, self.mean, self.std = opt, mean, std
         self.max_motion_length = opt.max_motion_length
         self.unit_length = opt.unit_length
+        # data.dynamic_length: no padding here (the collate pads per batch); edit pairs may be shorter than 40
+        # frames down to min_motion_length
+        self.dynamic_length = bool(getattr(opt, "dynamic_length", False))
+        self.min_edit_length = int(getattr(opt, "min_motion_length", 40))
         self.motionfix_start_id = motionfix_start_id
         self.motion_dir = getattr(opt, "motion_dir", pjoin(opt.root_dir, "HumanML3D", "new_joint_vecs"))
         self.text_dir = getattr(opt, "text_dir", pjoin(opt.root_dir, "HumanML3D", "texts"))
@@ -388,10 +411,10 @@ class HML3DMotionEditDataset(data.Dataset):
             if task_type == "editing":
                 motion = motion.item()
                 src_motion, tgt_motion = motion["source"], motion["target"]
-                if len(tgt_motion) < 40 or len(tgt_motion) > self.max_motion_length:
+                if len(tgt_motion) < self.min_edit_length or len(tgt_motion) > self.max_motion_length:
                     continue
                 # source keeps own len
-                if len(src_motion) < 40 or len(src_motion) > self.max_motion_length:
+                if len(src_motion) < self.min_edit_length or len(src_motion) > self.max_motion_length:
                     continue
                 text_data = self._read_edit_text_data(name)
                 if len(text_data) == 0:
@@ -513,7 +536,14 @@ class HML3DMotionEditDataset(data.Dataset):
             return (m_length // self.unit_length - 1) * self.unit_length
         return (m_length // self.unit_length) * self.unit_length
 
+    def item_frames(self, item):
+        """Frames this item needs after padding: the longer of source and target (for the length-bucketed sampler)."""
+        _, src_motion, tgt_motion, m_length, has_source = self.data_dict[self.name_list[item]]
+        return max(m_length, len(src_motion)) if has_source else m_length
+
     def _pad_motion(self, motion):
+        if self.dynamic_length:
+            return motion
         if len(motion) < self.max_motion_length:
             motion = np.concatenate([motion, np.zeros((self.max_motion_length - len(motion), motion.shape[1]))], axis=0)
         return motion
@@ -541,6 +571,11 @@ class HML3DMotionEditDataset(data.Dataset):
                 neg_tgt_motion = self.data_dict[neg_name][2]
                 same_m_length = (len(neg_tgt_motion) // self.unit_length) * self.unit_length
                 same_tgt_motion = neg_tgt_motion[:same_m_length]
+                if self.dynamic_length:
+                    # keep the batch length set by source and target: crop a longer negative to them
+                    limit = max(m_length, src_m_length)
+                    same_m_length = min(same_m_length, limit)
+                    same_tgt_motion = same_tgt_motion[:same_m_length]
         else:
             # gen crop, null source later
             m_length = self._crop_length(m_length)

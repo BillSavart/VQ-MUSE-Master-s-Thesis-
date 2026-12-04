@@ -231,6 +231,8 @@ class VQMotionTrainer:
             )
 
         sampler = getattr(train_loader, "sampler", None)
+        if hasattr(getattr(train_loader, "batch_sampler", None), "set_edit_ratio"):
+            sampler = train_loader.batch_sampler   # LengthBucketBatchSampler (data.dynamic_length)
         if "edit_sample_ratio" in stage and hasattr(sampler, "set_edit_ratio"):
             sampler.set_edit_ratio(stage["edit_sample_ratio"])
             if changed:
