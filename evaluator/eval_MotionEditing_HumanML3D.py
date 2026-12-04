@@ -16,7 +16,7 @@ from utils.fixseeds import fixseed
 from utils.word_vectorizer import WordVectorizer
 from utils.metrics import calculate_R_precision, calculate_activation_statistics, calculate_diversity
 from utils.metrics import calculate_frechet_distance, euclidean_distance_matrix
-from dataset.HumanML3D_dataset import Text2MotionDatasetEval, HML3DMotionEditDataset, collate_fn
+from dataset.HumanML3D_dataset import Text2MotionDatasetEval, HML3DMotionEditDataset, collate_fn, make_collate_fn_dynamic
 from evaluator.evaluator import evaluation_motion_editing_hml
 from evaluator.tmr_eval_wrapper import TMREvaluatorWrapper
 
@@ -99,6 +99,9 @@ def prepare_hml_opt(opt, trans_cfg):
     opt.max_motion_length = trans_cfg.data.max_motion_length
     opt.unit_length = trans_cfg.data.unit_length
     opt.max_text_len = trans_cfg.data.max_text_length
+    # data.dynamic_length (as in Train_vqmotion.py): no padding to max_motion_length, shorter edit pairs allowed
+    opt.dynamic_length = bool(getattr(trans_cfg.data, "dynamic_length", False))
+    opt.min_motion_length = int(getattr(trans_cfg.data, "min_motion_length", 40))
     return opt
 
 
@@ -146,8 +149,11 @@ def build_editing_loader(trans_cfg, hml3d_opt, mean, std, split, batch_size, num
     # Editing uses MotionFix/MotionLab-style source-target pairs only
     split_file = build_task_split(trans_cfg, hml3d_opt, split, "editing", motionfix_start_id)
     dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, split_file, motionfix_start_id=motionfix_start_id)
-    loader = DataLoader(dataset, batch_size=batch_size, drop_last=False, num_workers=num_workers,
-                        shuffle=False, pin_memory=True, collate_fn=collate_fn)
+    dynamic = getattr(hml3d_opt, "dynamic_length", False)
+    loader = DataLoader(dataset, batch_size=batch_size, drop_last=False, num_workers=num_workers, shuffle=False,
+                        pin_memory=True,
+                        collate_fn=make_collate_fn_dynamic(int(getattr(trans_cfg.data, "pad_multiple", 32))) if dynamic
+                        else collate_fn)
     return loader
 
 
