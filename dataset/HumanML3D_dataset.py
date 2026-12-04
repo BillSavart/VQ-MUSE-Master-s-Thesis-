@@ -9,6 +9,17 @@ import codecs as cs
 import hashlib
 from collections import defaultdict
 
+# Source reconstruction task (training.recon_prob): the target is the source itself and the instruction says so.
+# An explicit instruction, not the null text: the null text is the classifier-free-guidance branch, whose target
+# stays the edited motion.
+RECON_TEXTS = (
+    "Keep the motion unchanged.",
+    "Leave the motion as it is.",
+    "Do the same motion again without any change.",
+    "Repeat the motion exactly.",
+    "Make no changes to the motion.",
+)
+
 def collate_fn(batch):
     batch.sort(key=lambda x: x[3], reverse=True)
     return default_collate(batch)
@@ -391,6 +402,8 @@ class HML3DMotionEditDataset(data.Dataset):
         self.dynamic_length = bool(getattr(opt, "dynamic_length", False))
         self.min_edit_length = int(getattr(opt, "min_motion_length", 40))
         self.motionfix_start_id = motionfix_start_id
+        # training.recon_prob: share of edit items turned into source reconstruction (set on the training set only)
+        self.recon_prob = 0.0
         self.motion_dir = getattr(opt, "motion_dir", pjoin(opt.root_dir, "HumanML3D", "new_joint_vecs"))
         self.text_dir = getattr(opt, "text_dir", pjoin(opt.root_dir, "HumanML3D", "texts"))
         self.data_dict, self.name_list = {}, []
@@ -556,9 +569,17 @@ class HML3DMotionEditDataset(data.Dataset):
         same_src_text = ""
         same_src_flag = 0
         same_tgt_motion, same_m_length = None, m_length
-        if name in self.same_src_neg:
+        is_recon = int(bool(has_source) and self.recon_prob > 0 and random.random() < self.recon_prob)
+        if is_recon:
+            # target = source; the item's own edit (instruction and target) becomes the same-source negative
+            same_src_text, same_src_flag = caption, 1
+            neg_tgt_motion = tgt_motion
+            caption = random.choice(RECON_TEXTS)
+            tgt_motion, m_length = src_motion, len(src_motion)
+        elif name in self.same_src_neg:
             neg_name = random.choice(self.same_src_neg[name])
             same_src_text = self.edit_meta[neg_name]["text"]
+            neg_tgt_motion = self.data_dict[neg_name][2]
             same_src_flag = 1
 
         if has_source:
@@ -568,7 +589,6 @@ class HML3DMotionEditDataset(data.Dataset):
             tgt_motion = tgt_motion[:m_length]
             src_motion = src_motion[:src_m_length]
             if same_src_flag:
-                neg_tgt_motion = self.data_dict[neg_name][2]
                 same_m_length = (len(neg_tgt_motion) // self.unit_length) * self.unit_length
                 same_tgt_motion = neg_tgt_motion[:same_m_length]
                 if self.dynamic_length:
@@ -595,4 +615,5 @@ class HML3DMotionEditDataset(data.Dataset):
         src_motion, tgt_motion = self._pad_motion(src_motion), self._pad_motion(tgt_motion)
         same_tgt_motion = self._pad_motion(same_tgt_motion)
 
-        return caption, src_motion, tgt_motion, m_length, has_source, src_m_length, same_src_text, same_src_flag, same_tgt_motion, same_m_length
+        return (caption, src_motion, tgt_motion, m_length, has_source, src_m_length, same_src_text, same_src_flag,
+                same_tgt_motion, same_m_length, is_recon)

@@ -751,7 +751,9 @@ class VQMotion(nn.Module):
 
     def vq_delta_losses(self, pred_z, delta_pred, target_ids, source_ids,
                         target_mask, predict_mask, active_edit,
-                        target_prequant=None, intermediate_delta_pred=None):
+                        target_prequant=None, intermediate_delta_pred=None, rank_keep=None):
+        # rank_keep [B]: items the rank loss applies to (not source reconstruction: there the target is the source,
+        # so "closer to the target than to the source by a margin" cannot hold)
         zero = self.token_emb.weight.new_tensor(0.0)
         if pred_z is None or delta_pred is None:
             return zero, zero, zero
@@ -818,7 +820,8 @@ class VQMotion(nn.Module):
 
         margin = float(getattr(self.cfg.loss, "delta_rank_margin", 0.2))
         rank_dist = F.relu(margin + dist_tgt - dist_src)
-        rank_loss = (rank_dist * weight).sum() / weight.sum().clamp(min=1.0)
+        rank_weight = weight if rank_keep is None else weight * rank_keep.view(-1, 1).float()
+        rank_loss = (rank_dist * rank_weight).sum() / rank_weight.sum().clamp(min=1.0)
         return delta_loss, latent_loss, rank_loss
 
     def null_error_gain_loss(self, text_logits, null_logits, target_ids,
@@ -897,8 +900,9 @@ class VQMotion(nn.Module):
     def forward(self, target_input, source_input, text_input, m_lens, has_source, source_m_lens=None,
                 target_prequant=None,
                 same_src_text=None, same_src_flag=None,
-                same_target_input=None, same_m_lens=None):
+                same_target_input=None, same_m_lens=None, recon_flag=None):
         # target/source input are both multi-scale VQ ids
+        # recon_flag [B]: source reconstruction items (target = source, a fixed "keep it unchanged" instruction)
         if self.dynamic_length:
             self.set_length(target_input[-1].shape[1])
         self._rope = self.get_rope(target_input[-1].device)
@@ -1029,7 +1033,8 @@ class VQMotion(nn.Module):
             pred_z, delta_pred, target_ids, aligned_src_ids,
             target_mask, predict_mask, active_edit,
             target_prequant=target_prequant,
-            intermediate_delta_pred=intermediate_delta_pred
+            intermediate_delta_pred=intermediate_delta_pred,
+            rank_keep=None if recon_flag is None else ~recon_flag.to(target_ids.device).bool().view(-1)
         )
         null_gain_loss = raw_logits.new_tensor(0.0)
         null_gain_gap = raw_logits.new_tensor(0.0)
@@ -1066,10 +1071,23 @@ class VQMotion(nn.Module):
 
         # Skip the contrastive branch entirely for the no-InfoNCE ablation.
         if float(getattr(self.cfg.loss, "weight_motion_text_InfoNCE", 0.0)) > 0.0:
-            loss_mt = self.InfoNCE_text(
-                target_tokens, text_tokens_for_loss, target_mask, text_mask,
-                temperature=0.15,
-            )
+            # reconstruction items share a few fixed instructions: as text-motion pairs they would be false
+            # negatives of each other, so the contrastive loss leaves them out
+            keep = torch.ones(target_tokens.shape[0], dtype=torch.bool, device=target_tokens.device)
+            if recon_flag is not None:
+                keep = ~recon_flag.to(target_tokens.device).bool().view(-1)
+            if keep.all():
+                loss_mt = self.InfoNCE_text(
+                    target_tokens, text_tokens_for_loss, target_mask, text_mask,
+                    temperature=0.15,
+                )
+            elif keep.sum() >= 2:
+                loss_mt = self.InfoNCE_text(
+                    target_tokens[keep], text_tokens_for_loss[keep], target_mask[keep], text_mask[keep],
+                    temperature=0.15,
+                )
+            else:
+                loss_mt = ce_loss.new_zeros(())
         else:
             loss_mt = ce_loss.new_zeros(())
 

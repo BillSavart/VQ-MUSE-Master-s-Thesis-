@@ -282,6 +282,7 @@ class VQMotionTrainer:
         same_src_flag = data_batch[7] if len(data_batch) > 7 else None
         same_tgt_motion = data_batch[8] if len(data_batch) > 8 else None
         same_m_length = data_batch[9] if len(data_batch) > 9 else None
+        recon_flag = data_batch[10] if len(data_batch) > 10 else None  # source reconstruction items
         src_motion = src_motion.detach().float().to(self.device)
         tgt_motion = tgt_motion.detach().float().to(self.device)
         m_length = m_length.detach().long().to(self.device)
@@ -316,7 +317,8 @@ class VQMotionTrainer:
             target_code_idx, source_code_idx, caption, m_lens, has_source,
             source_m_lens=src_m_lens, target_prequant=target_prequant,
             same_src_text=same_src_text, same_src_flag=same_src_flag,
-            same_target_input=same_target_code_idx, same_m_lens=same_m_lens
+            same_target_input=same_target_code_idx, same_m_lens=same_m_lens,
+            recon_flag=recon_flag.to(self.device) if torch.is_tensor(recon_flag) else None
         )
 
         return _loss, loss_mt, delta_loss, latent_loss, rank_loss, null_gain_loss, null_gain_gap, same_loss, same_gap, _acc

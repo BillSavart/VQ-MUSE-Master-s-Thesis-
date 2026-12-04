@@ -315,6 +315,10 @@ if __name__ == '__main__':
     gen_opt.max_motion_length = int(getattr(cfg.data, "gen_max_motion_length", cfg.data.max_motion_length))
     w_vectorizer = WordVectorizer('./glove', 'our_vab')
     train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split)
+    # source reconstruction task: training items only (val keeps its real edits so best.tar is picked on editing)
+    train_dataset.recon_prob = float(getattr(cfg.training, "recon_prob", 0.0))
+    if train_dataset.recon_prob > 0:
+        print(f"source reconstruction: {train_dataset.recon_prob:.2f} of edit training items")
     val_dataset   = HML3DMotionEditDataset(hml3d_opt, mean, std, val_split, w_vectorizer=w_vectorizer)
     edit_eval_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, edit_eval_split, w_vectorizer=w_vectorizer)
     gen_eval_dataset = Text2MotionDatasetEval(gen_opt, mean, std, gen_eval_split, w_vectorizer)
