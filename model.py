@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from torch.distributions.categorical import Categorical
 from SnapMogen_model.encode_text import T5TextEncoder
 from SnapMogen_model.transformer.tools import *
-from Adaln_encoder import AdaLN_Encoder, AdaLN_ControlBranch, apply_rope, rope_cos_sin
+from Adaln_encoder import AdaLN_Encoder, AdaLN_ControlBranch, JointAdaLN_Encoder, apply_rope, rope_cos_sin
 
 '''
 Most of codes in our VAModel were borrowed from SnapMogen's Momask transformer, viewing details in https://github.com/snap-research/SnapMoGen/blob/main/model/transformer/transformer.py#L141
@@ -212,7 +212,15 @@ class VQMotion(nn.Module):
                                                               activation='gelu')
         self.seqTransEncoder = nn.TransformerEncoder(seqTransEncoderLayer,
                                                          num_layers=cfg.model.n_layers)"""
-        self.adaln_encoder = AdaLN_Encoder(model_dim=self.latent_dim, n_heads=cfg.model.n_heads, cond_dim=self.latent_dim,
+        # 'adaln' (released model): the main stack attends only among target tokens; text and source come in through
+        # the cross attention in front of it (text_cross, source_cross) and the side branches. 'joint' (MotionLab's
+        # MotionFlow Transformer): every block attends jointly to target, source and text tokens, each modality with
+        # its own path (adaLN, QKV, FFN); the source/text paths are modulated by the pooled text (text_global_mlp).
+        self.backbone = str(getattr(cfg.model, "backbone", "adaln")).lower()
+        if self.backbone not in {"adaln", "joint"}:
+            raise ValueError(f"Unsupported model.backbone={self.backbone!r}; expected 'adaln' or 'joint'.")
+        encoder_cls = JointAdaLN_Encoder if self.backbone == "joint" else AdaLN_Encoder
+        self.adaln_encoder = encoder_cls(model_dim=self.latent_dim, n_heads=cfg.model.n_heads, cond_dim=self.latent_dim,
                             ff_size=cfg.model.ff_size, n_layers=cfg.model.n_layers, dropout=cfg.model.dropout)
         # source control branch: source canvas residuals for edit samples
         self.use_source_control = bool(getattr(cfg.model, "use_source_control", True))
@@ -255,11 +263,14 @@ class VQMotion(nn.Module):
         self.apply(self.__init_weights)
 
         #Adaln zero init 
-        for block in self.adaln_encoder.layers:
-            nn.init.zeros_(block.adaln_proj[-1].weight)
-            nn.init.zeros_(block.adaln_proj[-1].bias)
-        nn.init.zeros_(self.adaln_encoder.final_adaln_proj[-1].weight)
-        nn.init.zeros_(self.adaln_encoder.final_adaln_proj[-1].bias)
+        if self.backbone == "joint":
+            self.adaln_encoder.init_zero()
+        else:
+            for block in self.adaln_encoder.layers:
+                nn.init.zeros_(block.adaln_proj[-1].weight)
+                nn.init.zeros_(block.adaln_proj[-1].bias)
+            nn.init.zeros_(self.adaln_encoder.final_adaln_proj[-1].weight)
+            nn.init.zeros_(self.adaln_encoder.final_adaln_proj[-1].bias)
         nn.init.zeros_(self.text_adaptor.residual_block[-1].weight)
         nn.init.zeros_(self.text_adaptor.residual_block[-1].bias)
         # source branch keeps normal inner init; zero only the output boundary
@@ -419,6 +430,18 @@ class VQMotion(nn.Module):
             transformer_input, aligned_source, cond=text_cross,
             padding_mask=padding_mask, rope=self._rope,
         )
+
+    def run_backbone(self, x, cond, padding_mask, source_tokens, source_mask, text_tokens, text_mask, **residuals):
+        """Main stack (residuals: control/delta residuals and gates). The joint backbone also attends to the source
+        tokens (rotary positions on the same token times as the target, as in source_cross) and the text tokens."""
+        if self.backbone != "joint":
+            return self.adaln_encoder(x=x, cond=cond, padding_mask=padding_mask, rope=self._rope, **residuals)
+        text_keep = text_mask.bool()
+        context_cond = self.text_global_mlp(self.masked_mean_pool(text_tokens, text_keep)).unsqueeze(1)
+        return self.adaln_encoder(x=x, cond=cond, padding_mask=padding_mask, rope=self._rope,
+                                  contexts=[source_tokens, text_tokens],
+                                  context_keep=[source_mask.bool(), text_keep],
+                                  context_cond=context_cond, context_ropes=[self._rope, None], **residuals)
 
     def set_vq_codebook(self, codebook):
         # Compatibility fallback for callers that only expose the code table.
@@ -719,15 +742,12 @@ class VQMotion(nn.Module):
             delta_residuals, latent_res_logits, _, _, _ = self.run_delta_branch(
                 transformer_input, text_cross, source_cross, asi, tm, ~tm, ae, need_latent=False
             )
-            output = self.adaln_encoder(
-                x=transformer_input,
-                cond=text_cross,
-                padding_mask=~tm,
+            output = self.run_backbone(
+                transformer_input, text_cross, ~tm, st, sm, cond_tokens, cond_mask,
                 control_residuals=control_residuals,
                 control_gate=ae.float(),
                 delta_residuals=delta_residuals,
                 delta_gate=ae.float() * self.delta_beta,
-                rope=self._rope
             )
             return self.apply_vq_delta_logits(self.output_process(output), latent_res_logits)
 
@@ -1009,15 +1029,12 @@ class VQMotion(nn.Module):
         )
 
         # AdaLN uses motion-aligned text condition
-        output = self.adaln_encoder(
-            x=transformer_input,
-            cond=text_cross,
-            padding_mask=~target_mask,
+        output = self.run_backbone(
+            transformer_input, text_cross, ~target_mask, source_tokens, source_mask, text_tokens, text_mask,
             control_residuals=control_residuals,
             control_gate=source_present.float(),
             delta_residuals=delta_residuals,
             delta_gate=active_edit.float() * self.delta_beta,
-            rope=self._rope
         )
         raw_logits = self.output_process(output)
         logits = self.apply_vq_delta_logits(raw_logits, latent_res_logits)
@@ -1046,13 +1063,11 @@ class VQMotion(nn.Module):
                     null_transformer_input, aligned_src, null_text_cross,
                     padding_mask=~target_mask,
                 )
-                null_output = self.adaln_encoder(
-                    x=null_transformer_input,
-                    cond=null_text_cross,
-                    padding_mask=~target_mask,
+                null_output = self.run_backbone(
+                    null_transformer_input, null_text_cross, ~target_mask, source_tokens, source_mask,
+                    null_text, text_mask,
                     control_residuals=null_control_residuals,
                     control_gate=source_present.float(),
-                    rope=self._rope
                 )
                 null_logits = self.output_process(null_output)
             null_gain_loss, null_gain_gap = self.null_error_gain_loss(
@@ -1142,15 +1157,13 @@ class VQMotion(nn.Module):
         )
 
         # predict token logits from current masked ids
-        output = self.adaln_encoder(
-            x=transformer_input,
-            cond=text_cross,
-            padding_mask=input_motion_padding_mask,
+        output = self.run_backbone(
+            transformer_input, text_cross, input_motion_padding_mask, source_tokens, input_source_mask,
+            input_text_embs, input_text_mask,
             control_residuals=control_residuals,
             control_gate=input_has_source.float(),
             delta_residuals=delta_residuals,
             delta_gate=active_edit.float() * self.delta_beta,
-            rope=self._rope
         )
         output_logits = self.output_process(output) # [B, L, dim] -> [B, dim, L]
         output_logits = self.apply_vq_delta_logits(output_logits, latent_res_logits)
