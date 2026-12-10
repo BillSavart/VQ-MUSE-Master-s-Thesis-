@@ -1,6 +1,7 @@
 from os.path import join as pjoin
 import torch
 from torch.utils import data
+import os
 import numpy as np
 from tqdm import tqdm
 from torch.utils.data._utils.collate import default_collate
@@ -25,6 +26,9 @@ def collate_fn(batch):
     return default_collate(batch)
 
 
+WARP_SLOT = 11  # 12-10: item slot of the DTW warp (HML3DMotionEditDataset with use_warp)
+
+
 def make_collate_fn_dynamic(multiple=32, motion_slots=(1, 2, 8)):
     """Collate for data.dynamic_length: pad the motions of a batch (source, target, same-source target) with zeros
     to the batch's longest, rounded up to `multiple` frames (32 = 8 tokens, so every VQ scale divides evenly)."""
@@ -38,6 +42,11 @@ def make_collate_fn_dynamic(multiple=32, motion_slots=(1, 2, 8)):
                 m = item[i]
                 if len(m) < T:
                     item[i] = np.concatenate([m, np.zeros((T - len(m), m.shape[1]), dtype=m.dtype)], axis=0)
+            # DTW warp (frames of B -> frame of A), -1 = none; only training items carry one (an evaluation
+            # wrapper may put its own index in that slot)
+            if len(item) > WARP_SLOT and isinstance(item[WARP_SLOT], np.ndarray) and len(item[WARP_SLOT]) < T:
+                w = item[WARP_SLOT]
+                item[WARP_SLOT] = np.concatenate([w, np.full(T - len(w), -1.0, dtype=np.float32)])
             padded.append(tuple(item))
         padded.sort(key=lambda x: x[3], reverse=True)
         return default_collate(padded)
@@ -393,7 +402,7 @@ class Text2MotionDataset(data.Dataset):
         print("Pointer Pointing at %d" % self.pointer)
 
 class HML3DMotionEditDataset(data.Dataset):
-    def __init__(self, opt, mean, std, split_file, motionfix_start_id=400000, w_vectorizer=None):
+    def __init__(self, opt, mean, std, split_file, motionfix_start_id=400000, w_vectorizer=None, use_warp=False):
         self.opt, self.mean, self.std = opt, mean, std
         self.max_motion_length = opt.max_motion_length
         self.unit_length = opt.unit_length
@@ -404,6 +413,9 @@ class HML3DMotionEditDataset(data.Dataset):
         self.motionfix_start_id = motionfix_start_id
         # training.recon_prob: share of edit items turned into source reconstruction (set on the training set only)
         self.recon_prob = 0.0
+        # 12-10 DTW-aligned source (data.warp_dir, training set only): warp/<id>.npy gives, per frame of B, the frame
+        # of A it matches (warp_labels.py); the item then carries it (slot WARP_SLOT, -1 = linear as before)
+        self.warp_dir = getattr(opt, "warp_dir", None) if use_warp else None
         self.motion_dir = getattr(opt, "motion_dir", pjoin(opt.root_dir, "HumanML3D", "new_joint_vecs"))
         self.text_dir = getattr(opt, "text_dir", pjoin(opt.root_dir, "HumanML3D", "texts"))
         self.data_dict, self.name_list = {}, []
@@ -615,5 +627,15 @@ class HML3DMotionEditDataset(data.Dataset):
         src_motion, tgt_motion = self._pad_motion(src_motion), self._pad_motion(tgt_motion)
         same_tgt_motion = self._pad_motion(same_tgt_motion)
 
-        return (caption, src_motion, tgt_motion, m_length, has_source, src_m_length, same_src_text, same_src_flag,
+        item = (caption, src_motion, tgt_motion, m_length, has_source, src_m_length, same_src_text, same_src_flag,
                 same_tgt_motion, same_m_length, is_recon)
+        if self.warp_dir is None:
+            return item
+        warp = np.full(len(tgt_motion), -1.0, dtype=np.float32)
+        path = pjoin(self.warp_dir, name + ".npy")
+        if has_source and not is_recon and os.path.exists(path):
+            w = np.load(path).astype(np.float32)[:m_length]
+            if len(w) < m_length:
+                w = np.concatenate([w, np.full(m_length - len(w), w[-1] if len(w) else 0.0, dtype=np.float32)])
+            warp[:m_length] = np.clip(w, 0, max(src_m_length - 1, 0))
+        return item + (warp,)

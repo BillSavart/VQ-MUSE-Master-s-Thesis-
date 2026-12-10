@@ -347,6 +347,22 @@ class VQMotion(nn.Module):
         return torch.cat([torch.arange(ps, device=device, dtype=torch.float32) * scale + (scale - 1) / 2.0
                           for scale, ps in zip(self.scales, self.patch_sizes)])
 
+    def warped_source_rope(self, src_warp, has_warp, source_m_lens):
+        """RoPE tables [B, 1, L, D/2] for A's tokens: rows with a warp put each token at the B time (finest-token units)
+        whose matched A position first reaches the token's centre; other rows keep their own token times."""
+        device = src_warp.device
+        times = self.token_times(device)                                                  # [L]
+        B = src_warp.shape[0]
+        n_src = source_m_lens.long().clamp(min=1).view(-1, 1)                             # A length, finest tokens
+        seq = torch.where(src_warp >= 0, src_warp, torch.full_like(src_warp, float("inf")))
+        seq = torch.cummax(torch.nan_to_num(seq, posinf=1e9), dim=1).values.contiguous()  # non-decreasing for search
+        q = torch.minimum(times.unsqueeze(0).expand(B, -1), (n_src - 1).float()).contiguous()
+        warped = torch.searchsorted(seq, q).float()                                        # first B token reaching it
+        pos = torch.where(has_warp, warped, times.unsqueeze(0).expand(B, -1))
+        head_dim = self.latent_dim // self.cfg.model.n_heads
+        cos, sin = rope_cos_sin(pos, head_dim, self.rope_base)                            # [B, L, D/2]
+        return cos.unsqueeze(1), sin.unsqueeze(1)
+
     def get_rope(self, device):
         if self.pos_encoding != "rope":
             return None
@@ -900,8 +916,12 @@ class VQMotion(nn.Module):
     def forward(self, target_input, source_input, text_input, m_lens, has_source, source_m_lens=None,
                 target_prequant=None,
                 same_src_text=None, same_src_flag=None,
-                same_target_input=None, same_m_lens=None, recon_flag=None):
+                same_target_input=None, same_m_lens=None, recon_flag=None, src_warp=None):
         # target/source input are both multi-scale VQ ids
+        # src_warp [B, finest tokens of B] (12-10, training only): A's position (finest-token units) matched to each
+        # finest token of B by DTW (warp_labels.py); rows < 0 keep the linear alignment. With it the source canvas
+        # gathers A's token at the matched time and A's keys in source cross attention get RoPE at the B time they
+        # match (an Aligned RoPE that follows the DTW path instead of the frame index).
         # recon_flag [B]: source reconstruction items (target = source, a fixed "keep it unchanged" instruction)
         if self.dynamic_length:
             self.set_length(target_input[-1].shape[1])
@@ -940,6 +960,14 @@ class VQMotion(nn.Module):
         source_tokens = torch.where(source_present, source_tokens, self.null_source_embed.expand_as(source_tokens))
 
         # ControlNet canvas: align source tokens to target timeline
+        has_warp = None
+        src_rope = self._rope
+        if src_warp is not None:
+            has_warp = (src_warp[:, 0] >= 0).view(-1, 1)                                   # [B, 1]
+            if not bool(has_warp.any()):
+                has_warp = None
+        if has_warp is not None and self._rope is not None:
+            src_rope = self.warped_source_rope(src_warp, has_warp, source_m_lens)
         aligned_src = []
         aligned_src_ids = []
         start = 0
@@ -948,6 +976,10 @@ class VQMotion(nn.Module):
             src_len = (source_m_lens // scale).long().clamp(min=1)                         # [B]
             t = torch.arange(ps, device=target_ids.device).float().unsqueeze(0)            # [1, ps]
             idx = torch.round(t * (src_len - 1).float().unsqueeze(1) / (tgt_len - 1).clamp(min=1).float().unsqueeze(1)).long()
+            if has_warp is not None:
+                centre = (t * scale + (scale - 1) / 2.0).round().long().clamp(max=src_warp.shape[1] - 1)
+                pos = src_warp.gather(1, centre.expand(src_warp.shape[0], -1))            # A position, finest tokens
+                idx = torch.where(has_warp, torch.div(pos.clamp(min=0), scale, rounding_mode="floor").long(), idx)
             idx = torch.minimum(idx, (src_len - 1).unsqueeze(1))                           # stay inside source valid range
             aligned_src.append(torch.gather(source_tokens[:, start:start + ps], 1, idx.unsqueeze(-1).expand(-1, -1, source_tokens.shape[-1])))
             aligned_src_ids.append(torch.gather(source_ids_clean[:, start:start + ps], 1, idx))
@@ -991,13 +1023,21 @@ class VQMotion(nn.Module):
         if self.training and getattr(self.cfg.training, "pert_prob", 0.0) > 0.:
             pert_mask = (torch.rand_like(target_mask, dtype=torch.float) < self.cfg.training.pert_prob) & (~predict_mask) & target_mask.bool()
             masked_motion_ids = torch.where(pert_mask, torch.randint_like(target_ids, high=self.mask_id), masked_motion_ids)
+        # anchored context (12-09, for source-anchored generation): with probability training.anchor_ctx_prob per
+        # edit item with its source shown, the visible target tokens are A's tokens aligned to the target timeline
+        # instead of B's, as when generation starts from A's tokens; the loss stays on B's masked tokens
+        anchor_ctx = float(getattr(self.cfg.training, "anchor_ctx_prob", 0.0)) if self.training else 0.0
+        if anchor_ctx > 0:
+            pick = (torch.rand(bs, 1, device=target_ids.device) < anchor_ctx) & source_present.view(-1, 1)
+            swap = pick & ~predict_mask & target_mask.bool()
+            masked_motion_ids = torch.where(swap, aligned_src_ids, masked_motion_ids)
         # force full mask sample
         masked_motion_ids = torch.where(full_drop, self.mask_id, masked_motion_ids)
         masked_motion_tokens = self.motion_process(masked_motion_ids, time_to_arrival_pe)
 
         # CA Stack
         text_cross = self.text_cross(masked_motion_tokens, text_tokens, text_mask)
-        source_cross = self.source_cross(text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=self._rope)
+        source_cross = self.source_cross(text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=src_rope)
         source_cross = torch.where(source_present, source_cross, text_cross)
         transformer_input = masked_motion_tokens + source_cross
 
@@ -1044,7 +1084,7 @@ class VQMotion(nn.Module):
             with torch.no_grad():
                 null_text = self.null_text_embed.expand_as(text_tokens)
                 null_text_cross = self.text_cross(masked_motion_tokens, null_text, text_mask)
-                null_source_cross = self.source_cross(null_text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=self._rope)
+                null_source_cross = self.source_cross(null_text_cross, source_tokens, source_mask, q_rope=self._rope, k_rope=src_rope)
                 null_source_cross = torch.where(source_present, null_source_cross, null_text_cross)
                 null_transformer_input = masked_motion_tokens + null_source_cross
                 null_control_residuals = self.run_source_control(
@@ -1095,7 +1135,8 @@ class VQMotion(nn.Module):
     
     def forward_with_cond_scale(self, motion_ids, source_ids, text_embs, time_to_arrival_pe, source_pe,
                                 source_mask, text_mask, motion_padding_mask, has_source, mask_ratio,
-                                cond_scale=3, source_scale=None):    # dual CFG: source-preservation + text-edit
+                                cond_scale=3, source_scale=None,    # dual CFG: source-preservation + text-edit
+                                neg_text_embs=None, neg_text_mask=None):  # 12-10: branch B with this text instead of null
         # Three branches for composable guidance:
         #   A(uncond): null source + null text
         #   B(src)   : source      + null text
@@ -1118,6 +1159,13 @@ class VQMotion(nn.Module):
         task_is_edit = has_source.view(-1, 1, 1).bool()
         input_has_source = torch.cat([torch.zeros_like(task_is_edit), task_is_edit, task_is_edit], dim=0)
         input_has_text = torch.cat([torch.zeros_like(task_is_edit), torch.zeros_like(task_is_edit), torch.ones_like(task_is_edit)], dim=0)
+        if neg_text_embs is not None:
+            # 12-10 negative-prompt guidance: branch B = source + a neutral instruction ("Keep the motion unchanged.",
+            # the reconstruction text of training.recon_prob), so cond_scale amplifies what the edit text asks for
+            # beyond keeping A, not everything any text adds over no text.
+            input_text_embs = torch.cat([null_text, neg_text_embs, text_embs], dim=0)
+            input_text_mask = torch.cat([text_mask, neg_text_mask, text_mask], dim=0)
+            input_has_text = torch.cat([torch.zeros_like(task_is_edit), torch.ones_like(task_is_edit), torch.ones_like(task_is_edit)], dim=0)
 
         # source condition (null for branch A, or for has_source=0 samples)
         input_motion_embs = self.motion_process(input_motion_ids, input_toa_pe)
@@ -1191,16 +1239,24 @@ class VQMotion(nn.Module):
                  source_cond_scale=None,   # dual CFG: preservation strength; None -> 1.0
                  source_m_lens=None,       # source len
                  source_keep_ratio=0.0,    # dynamic in-painting: 鎖住這比例的 source token 當畫布(0=關閉)
+                 source_anchor=0.0,        # confidence anchoring: start from A's tokens, regenerate the 1-anchor share the model finds least likely (0=off)
+                 anchor_score="prob",      # "prob": p(A's token | edit text); "contrast": log p(. | edit text) - log p(. | "Keep the motion unchanged.")
+                 source_keep_mask=None,    # (b, all scales' tokens) bool: keep A's aligned token at these target positions, regenerate the rest (an edit map; None=off)
                  temperature=1,
                  topk_filter_thres=0.95,
-                 gsample=False):   #borrow from SnapMogen
+                 gsample=False,   #borrow from SnapMogen
+                 neg_text=None):  # 12-10: guidance against this instruction instead of no text (None = original)
         device = self.device
         B = len(m_lens)
 
-        # encode text once
-        text_tokens, text_mask = self.text_emb.get_text_embeddings(text_input)
+        # encode text once (with the negative instruction in the same call, so both share one padded length)
+        text_tokens, text_mask = self.text_emb.get_text_embeddings(list(text_input) + ([neg_text] * B if neg_text else []))
         text_tokens = self.text_adaptor(text_tokens)
         text_mask = text_mask.bool()
+        neg_kw = {}
+        if neg_text:
+            neg_kw = dict(neg_text_embs=text_tokens[B:], neg_text_mask=text_mask[B:])
+            text_tokens, text_mask = text_tokens[:B], text_mask[:B]
         text_cfg_mask = self.CFG_mask(text_tokens, t_drop)
         text_tokens = torch.where(text_cfg_mask,  self.null_text_embed, text_tokens)
 
@@ -1246,7 +1302,9 @@ class VQMotion(nn.Module):
         # dynamic source in-painting: 鎖住一部分 source token 當畫布，模型只重畫其餘 → 輸出貼著來源動作。
         # 純推論(不需重訓)：BERT 式訓練本就會「給定可見 token 補齊其餘」，鎖住的 token 全程當可見脈絡。
         keep_mask = torch.zeros_like(ids, dtype=torch.bool)
-        if source_keep_ratio and source_keep_ratio > 0:
+        anchor = float(source_anchor or 0.0)
+        mask_cap = None
+        if (source_keep_ratio and source_keep_ratio > 0) or anchor > 0 or source_keep_mask is not None:
             # In-paint on the target timeline. Source and edited outputs may
             # have different durations, so raw source IDs cannot be copied by
             # position without first applying the same temporal alignment used
@@ -1268,6 +1326,53 @@ class VQMotion(nn.Module):
                 start += ps
             aligned_source_ids = torch.cat(aligned_source_ids, dim=1)
 
+        if anchor > 0:
+            # Source anchoring (12-09, docs/SOTA_PLAN.md phase 1, a discrete take on SuperMotion's source reuse):
+            # one pass with every target token masked scores A's aligned token at each position under the edit
+            # text (guided logits). The target starts as A's tokens; the first step re-masks the (1 - anchor)
+            # share with the lowest scores and the usual schedule (capped at that share) regenerates them.
+            # Tokens of A that are not re-masked then score 1e4 and stay A's. Rows without a source: plain
+            # generation. No retraining: the masked model already fills masked tokens around visible ones.
+            logits0 = self.forward_with_cond_scale(ids, source_ids, text_tokens,
+                                                   time_to_arrival_pe=time_to_arrival_pe, source_pe=source_pe,
+                                                   source_mask=source_mask, text_mask=text_mask,
+                                                   motion_padding_mask=padding_mask, has_source=has_source,
+                                                   mask_ratio=1.0, cond_scale=cond_scale,
+                                                   source_scale=source_cond_scale, **neg_kw)
+            gather_ids = aligned_source_ids.clamp(0, logits0.shape[1] - 1).unsqueeze(-1)
+            if anchor_score == "prob":
+                p_source = logits0.permute(0, 2, 1).softmax(dim=-1).gather(2, gather_ids).squeeze(-1)
+            elif anchor_score == "contrast":
+                # 12-09: an edit map without training, as DiffEdit's mask from two prompts: A's token is scored by
+                # how much the edit instruction lowers its log-probability against the reconstruction instruction
+                # the model was trained on (training.recon_prob, dataset RECON_TEXTS[0]). Positions the edit does
+                # not touch score near 0 even where the token itself is uncertain (recording noise).
+                recon_tokens, recon_mask = self.text_emb.get_text_embeddings(["Keep the motion unchanged."] * B)
+                recon_tokens = self.text_adaptor(recon_tokens)
+                logits_r = self.forward_with_cond_scale(ids, source_ids, recon_tokens,
+                                                        time_to_arrival_pe=time_to_arrival_pe, source_pe=source_pe,
+                                                        source_mask=source_mask, text_mask=recon_mask.bool(),
+                                                        motion_padding_mask=padding_mask, has_source=has_source,
+                                                        mask_ratio=1.0, cond_scale=cond_scale,
+                                                        source_scale=source_cond_scale)
+                p_source = (logits0.permute(0, 2, 1).log_softmax(dim=-1).gather(2, gather_ids)
+                            - logits_r.permute(0, 2, 1).log_softmax(dim=-1).gather(2, gather_ids)).squeeze(-1)
+            else:
+                raise ValueError(f"anchor_score {anchor_score!r}: prob or contrast")
+            anchored = non_padding_mask & has_source
+            ids = torch.where(anchored, aligned_source_ids, ids)
+            scores = torch.where(anchored, p_source, scores)
+            mask_cap = torch.where(has_source.view(-1), torch.full_like(new_mlens, 1.0 - anchor, dtype=torch.float),
+                                   torch.ones_like(new_mlens, dtype=torch.float))
+
+        if source_keep_mask is not None:
+            # 12-09: an external edit map (e.g. an oracle from B on val, or a predicted one): A's aligned tokens stay
+            # where it says unchanged; the schedule's mask share is capped at each row's share left to generate
+            keep_mask = source_keep_mask.to(device).bool() & non_padding_mask & has_source
+            ids = torch.where(keep_mask, aligned_source_ids, ids)
+            scores = torch.where(keep_mask, torch.full_like(scores, 1e4), scores)
+            mask_cap = 1.0 - keep_mask.sum(1).float() / new_mlens.float().clamp(min=1)
+        elif source_keep_ratio and source_keep_ratio > 0:
             r = torch.rand_like(ids, dtype=torch.float)
             keep_mask = (r < float(source_keep_ratio)) & non_padding_mask & has_source
             ids = torch.where(keep_mask, aligned_source_ids, ids)
@@ -1276,12 +1381,13 @@ class VQMotion(nn.Module):
         for timestep in torch.linspace(0, 1, timesteps, device=device):
             # 0 < timestep < 1
             rand_mask_prob = self.noise_schedule(timestep)  # Tensor
+            mask_share = rand_mask_prob if mask_cap is None else torch.minimum(rand_mask_prob, mask_cap)
 
             '''
             Maskout, and cope with variable length
             '''
             # fix: the ratio regarding lengths, instead of seq_len
-            num_token_masked = torch.round(rand_mask_prob * new_mlens).clamp(min=1)  # (b, )
+            num_token_masked = torch.round(mask_share * new_mlens).clamp(min=1)  # (b, )
 
             # remask low-confidence tokens for the next refinement step
             sorted_indices = scores.argsort(dim=1)  # (b, k), sorted_indices[i, j] = the index of j-th lowest element in scores on dim=1
@@ -1305,7 +1411,7 @@ class VQMotion(nn.Module):
                                                   has_source=has_source,
                                                   mask_ratio=rand_mask_prob,
                                                   cond_scale=cond_scale,
-                                                  source_scale=source_cond_scale)
+                                                  source_scale=source_cond_scale, **neg_kw)
             
 
             logits = logits.permute(0, 2, 1)  # (b, ntoken, seqlen) -> (b, seqlen, ntoken)

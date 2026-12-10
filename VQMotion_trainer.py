@@ -283,6 +283,7 @@ class VQMotionTrainer:
         same_tgt_motion = data_batch[8] if len(data_batch) > 8 else None
         same_m_length = data_batch[9] if len(data_batch) > 9 else None
         recon_flag = data_batch[10] if len(data_batch) > 10 else None  # source reconstruction items
+        src_warp = data_batch[11] if len(data_batch) > 11 else None  # 12-10 DTW warp (frames), -1 = linear
         src_motion = src_motion.detach().float().to(self.device)
         tgt_motion = tgt_motion.detach().float().to(self.device)
         m_length = m_length.detach().long().to(self.device)
@@ -312,13 +313,19 @@ class VQMotionTrainer:
 
         #ensure all input device consistant
         caption = caption.to(self.device).float() if torch.is_tensor(caption) else caption
+        src_warp_tok = None
+        if torch.is_tensor(src_warp) and bool((src_warp >= 0).any()):
+            # frames of B -> A frame  ==>  finest tokens of B (their middle frame) -> A position in finest tokens
+            unit = int(self.config.data.unit_length)
+            src_warp_tok = src_warp.float().to(self.device)[:, unit // 2::unit] / unit
 
         _loss, loss_mt, delta_loss, latent_loss, rank_loss, null_gain_loss, null_gain_gap, same_loss, same_gap, _acc = self.training_model(
             target_code_idx, source_code_idx, caption, m_lens, has_source,
             source_m_lens=src_m_lens, target_prequant=target_prequant,
             same_src_text=same_src_text, same_src_flag=same_src_flag,
             same_target_input=same_target_code_idx, same_m_lens=same_m_lens,
-            recon_flag=recon_flag.to(self.device) if torch.is_tensor(recon_flag) else None
+            recon_flag=recon_flag.to(self.device) if torch.is_tensor(recon_flag) else None,
+            src_warp=src_warp_tok
         )
 
         return _loss, loss_mt, delta_loss, latent_loss, rank_loss, null_gain_loss, null_gain_gap, same_loss, same_gap, _acc
@@ -390,6 +397,25 @@ class VQMotionTrainer:
         return f"{stem}_{index}{ext}"
 
     
+
+    def init_from_checkpoint(self):
+        """exp.init_ckpt: load another run's weights (its EMA weights when exp.init_use_ema) into training_model."""
+        init_ckpt = getattr(self.config.exp, "init_ckpt", None)
+        if not init_ckpt:
+            return
+        checkpoint = torch.load(init_ckpt, map_location=self.device, weights_only=True)
+        state = dict(checkpoint['training_model'])
+        ema_state = checkpoint.get('ema') or {}
+        if bool(getattr(self.config.exp, "init_use_ema", True)) and 'shadow' in ema_state:
+            for name, value in ema_state['shadow'].items():
+                if name in state:
+                    state[name] = value
+        missing, unexpected = self.training_model.load_state_dict(state, strict=False)
+        print(f"fine-tune from {init_ckpt} (epoch {checkpoint.get('epoch', '?')}, "
+              f"EMA weights: {'shadow' in ema_state and bool(getattr(self.config.exp, 'init_use_ema', True))}); "
+              f"missing {len(missing)}, unexpected {len(unexpected)}")
+        assert not missing, missing[:5]
+        del checkpoint
 
     def train(self, train_loader, val_loader, eval_loader, gen_eval_loader=None):
         self.training_model.to(self.device)
@@ -466,8 +492,13 @@ class VQMotionTrainer:
             import gc
             gc.collect()
             torch.cuda.empty_cache()
-        elif self.use_ema:
-            self.ema = ModelEMA(self.training_model, self.ema_decay)
+        else:
+            # fine-tuning (12-09): start from another run's weights (exp.init_ckpt; its EMA weights when
+            # exp.init_use_ema, the ones every evaluation uses) with a fresh optimizer, schedule, epoch count and
+            # best metrics in this run's own stage_dir
+            self.init_from_checkpoint()
+            if self.use_ema:
+                self.ema = ModelEMA(self.training_model, self.ema_decay)
 
         if self.use_ema:
             print(f"EMA enabled: decay={self.ema_decay}")

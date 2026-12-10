@@ -314,7 +314,11 @@ if __name__ == '__main__':
     gen_opt = copy.copy(hml3d_opt)
     gen_opt.max_motion_length = int(getattr(cfg.data, "gen_max_motion_length", cfg.data.max_motion_length))
     w_vectorizer = WordVectorizer('./glove', 'our_vab')
-    train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split)
+    # 12-10 DTW-aligned source: data.warp_dir (warp_labels.py), training set only; val/test keep the linear alignment
+    hml3d_opt.warp_dir = getattr(cfg.data, "warp_dir", None)
+    train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split, use_warp=bool(hml3d_opt.warp_dir))
+    if hml3d_opt.warp_dir:
+        print(f"DTW-aligned source for training: {hml3d_opt.warp_dir}")
     # source reconstruction task: training items only (val keeps its real edits so best.tar is picked on editing)
     train_dataset.recon_prob = float(getattr(cfg.training, "recon_prob", 0.0))
     if train_dataset.recon_prob > 0:
