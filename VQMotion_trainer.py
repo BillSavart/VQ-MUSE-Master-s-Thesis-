@@ -391,6 +391,25 @@ class VQMotionTrainer:
 
     
 
+    def init_from_checkpoint(self):
+        """exp.init_ckpt: load another run's weights (its EMA weights when exp.init_use_ema) into training_model."""
+        init_ckpt = getattr(self.config.exp, "init_ckpt", None)
+        if not init_ckpt:
+            return
+        checkpoint = torch.load(init_ckpt, map_location=self.device, weights_only=True)
+        state = dict(checkpoint['training_model'])
+        ema_state = checkpoint.get('ema') or {}
+        if bool(getattr(self.config.exp, "init_use_ema", True)) and 'shadow' in ema_state:
+            for name, value in ema_state['shadow'].items():
+                if name in state:
+                    state[name] = value
+        missing, unexpected = self.training_model.load_state_dict(state, strict=False)
+        print(f"fine-tune from {init_ckpt} (epoch {checkpoint.get('epoch', '?')}, "
+              f"EMA weights: {'shadow' in ema_state and bool(getattr(self.config.exp, 'init_use_ema', True))}); "
+              f"missing {len(missing)}, unexpected {len(unexpected)}")
+        assert not missing, missing[:5]
+        del checkpoint
+
     def train(self, train_loader, val_loader, eval_loader, gen_eval_loader=None):
         self.training_model.to(self.device)
         self.vq_model.to(self.device)
@@ -466,8 +485,13 @@ class VQMotionTrainer:
             import gc
             gc.collect()
             torch.cuda.empty_cache()
-        elif self.use_ema:
-            self.ema = ModelEMA(self.training_model, self.ema_decay)
+        else:
+            # fine-tuning (12-09): start from another run's weights (exp.init_ckpt; its EMA weights when
+            # exp.init_use_ema, the ones every evaluation uses) with a fresh optimizer, schedule, epoch count and
+            # best metrics in this run's own stage_dir
+            self.init_from_checkpoint()
+            if self.use_ema:
+                self.ema = ModelEMA(self.training_model, self.ema_decay)
 
         if self.use_ema:
             print(f"EMA enabled: decay={self.ema_decay}")
