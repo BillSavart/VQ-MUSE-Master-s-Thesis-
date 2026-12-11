@@ -2,6 +2,7 @@ from os.path import join as pjoin
 import torch
 from torch.utils import data
 import os
+import json
 import numpy as np
 from dataset.target_warp import warp_target
 from tqdm import tqdm
@@ -403,7 +404,8 @@ class Text2MotionDataset(data.Dataset):
         print("Pointer Pointing at %d" % self.pointer)
 
 class HML3DMotionEditDataset(data.Dataset):
-    def __init__(self, opt, mean, std, split_file, motionfix_start_id=400000, w_vectorizer=None, use_warp=False):
+    def __init__(self, opt, mean, std, split_file, motionfix_start_id=400000, w_vectorizer=None, use_warp=False,
+                 gen_extra_list=None):
         self.opt, self.mean, self.std = opt, mean, std
         self.max_motion_length = opt.max_motion_length
         self.unit_length = opt.unit_length
@@ -490,6 +492,38 @@ class HML3DMotionEditDataset(data.Dataset):
             except Exception as e:
                 print(e)
 
+        # 12-11 extra generation data (data.gen_extra_list, training set only): single clips of the edit pairs with
+        # their own captions, as text-to-motion items. One JSON line per clip: {"name": edit pair id, "key": "source" or
+        # "target", "captions": [...]}. The motion is the array the pair already holds (no copy); items are named
+        # G<pair id><s|t> and flagged in get_extra_flags() so the sampler can give them their own share.
+        self.extra_names = set()
+        if gen_extra_list:
+            lo, hi = int(getattr(opt, "gen_extra_min", 40)), int(getattr(opt, "gen_extra_max", 400))
+            n_skip = 0
+            for line in open(gen_extra_list, encoding="utf-8"):
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                name, key = row["name"], row["key"]
+                if name in self.data_dict and self.data_dict[name][4]:
+                    motion = self.data_dict[name][1 if key == "source" else 2]
+                else:
+                    try:
+                        motion = np.load(pjoin(self.motion_dir, name + ".npy"), allow_pickle=True).item()[key]
+                    except Exception:
+                        n_skip += 1
+                        continue
+                captions = [c.strip() for c in row["captions"] if c and c.strip()]
+                if not captions or not lo <= len(motion) <= hi:
+                    n_skip += 1
+                    continue
+                new_name = f"G{name}{key[0]}"
+                self.data_dict[new_name] = ([{"caption": c, "tokens": None} for c in captions], None, motion,
+                                            len(motion), 0)
+                self.name_list.append(new_name)
+                self.extra_names.add(new_name)
+            print(f"extra generation items: {len(self.extra_names)} ({n_skip} skipped: length {lo}-{hi} or missing)")
+
         self._build_same_source_neg()
         print(f"Total samples: {len(self.name_list)}")
         if len(self.edit_meta) > 0:
@@ -542,6 +576,10 @@ class HML3DMotionEditDataset(data.Dataset):
 
     def __len__(self):
         return len(self.name_list)
+
+    def get_extra_flags(self):
+        """1 for the extra generation items (data.gen_extra_list), else 0."""
+        return np.asarray([int(name in self.extra_names) for name in self.name_list], dtype=np.int64)
 
     def get_task_flags(self):
         """Return one edit flag per name without sampling dataset items.

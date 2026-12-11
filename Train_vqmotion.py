@@ -12,12 +12,16 @@ from VQMotion_trainer import VQMotionTrainer
 from utils.get_opt import get_opt
 
 class TaskRatioSampler(Sampler):
-    def __init__(self, is_edit, num_samples, edit_ratio=0.5, replacement=True):
+    def __init__(self, is_edit, num_samples, edit_ratio=0.5, replacement=True, is_extra=None, extra_share=0.0):
         self.is_edit = np.asarray(is_edit, dtype=np.int64)
         self.num_samples = int(num_samples)
         self.replacement = bool(replacement)
         self.n_edit = int(self.is_edit.sum())
         self.n_gen = int(len(self.is_edit) - self.n_edit)
+        # 12-11 extra generation items (data.gen_extra_list) get `extra_share` of the generation draws
+        self.is_extra = np.zeros_like(self.is_edit) if is_extra is None else np.asarray(is_extra, dtype=np.int64)
+        self.n_extra = int(self.is_extra.sum())
+        self.extra_share = float(extra_share) if self.n_extra > 0 else 0.0
         self.set_edit_ratio(edit_ratio)
 
     def set_edit_ratio(self, edit_ratio):
@@ -30,6 +34,11 @@ class TaskRatioSampler(Sampler):
                 self.edit_ratio / self.n_edit,
                 (1.0 - self.edit_ratio) / self.n_gen,
             )
+            if self.n_extra > 0 and self.n_gen > self.n_extra:
+                gen = (1.0 - self.edit_ratio)
+                weights = np.where(self.is_extra == 1, gen * self.extra_share / self.n_extra, weights)
+                weights = np.where((self.is_edit == 0) & (self.is_extra == 0),
+                                   gen * (1.0 - self.extra_share) / (self.n_gen - self.n_extra), weights)
         else:
             weights = np.ones_like(self.is_edit, dtype=np.float64) / max(len(self.is_edit), 1)
         indices = torch.multinomial(
@@ -320,8 +329,13 @@ if __name__ == '__main__':
     hml3d_opt.target_warp_dir = getattr(cfg.data, "target_warp_dir", None)
     hml3d_opt.target_warp_smooth = int(getattr(cfg.data, "target_warp_smooth", 9))
     assert not (hml3d_opt.warp_dir and hml3d_opt.target_warp_dir), "warp_dir and target_warp_dir are alternatives"
+    # 12-11 extra generation data: single BONES-SEED clips with their captions (training set only)
+    gen_extra_list = getattr(cfg.data, "gen_extra_list", None)
+    hml3d_opt.gen_extra_min = int(getattr(cfg.data, "gen_extra_min", 40))
+    hml3d_opt.gen_extra_max = int(getattr(cfg.data, "gen_extra_max", 400))
     train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split,
-                                           use_warp=bool(hml3d_opt.warp_dir or hml3d_opt.target_warp_dir))
+                                           use_warp=bool(hml3d_opt.warp_dir or hml3d_opt.target_warp_dir),
+                                           gen_extra_list=gen_extra_list)
     if hml3d_opt.warp_dir:
         print(f"DTW-aligned source for training: {hml3d_opt.warp_dir}")
     if hml3d_opt.target_warp_dir:
@@ -346,7 +360,13 @@ if __name__ == '__main__':
         edit_ratio = float(getattr(cfg.training, "edit_sample_ratio", 0.5))
         edit_ratio = min(max(edit_ratio, 0.0), 1.0)
         print(f"task sample ratio: gen {1.0 - edit_ratio:.2f}, edit {edit_ratio:.2f}")
-        train_sampler = TaskRatioSampler(is_edit, num_samples=len(is_edit), edit_ratio=edit_ratio, replacement=True)
+        is_extra = train_dataset.get_extra_flags()
+        extra_share = float(getattr(cfg.data, "gen_extra_share", 0.5))
+        # the epoch keeps its length without the extra items, so a run with them takes the same number of steps
+        train_sampler = TaskRatioSampler(is_edit, num_samples=len(is_edit) - int(is_extra.sum()), edit_ratio=edit_ratio,
+                                         replacement=True, is_extra=is_extra, extra_share=extra_share)
+        if is_extra.sum() > 0:
+            print(f"extra generation items: {int(is_extra.sum())}, {extra_share:.2f} of generation draws")
         if dynamic:
             frames = [train_dataset.item_frames(i) for i in range(len(train_dataset))]
             train_batches = LengthBucketBatchSampler(frames, cfg.training.batch_size, max_frames, index_sampler=train_sampler,
