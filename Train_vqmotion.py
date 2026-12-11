@@ -316,9 +316,16 @@ if __name__ == '__main__':
     w_vectorizer = WordVectorizer('./glove', 'our_vab')
     # 12-10 DTW-aligned source: data.warp_dir (warp_labels.py), training set only; val/test keep the linear alignment
     hml3d_opt.warp_dir = getattr(cfg.data, "warp_dir", None)
-    train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split, use_warp=bool(hml3d_opt.warp_dir))
+    # 12-11 target on the source's timeline (dataset/target_warp.py), training set only
+    hml3d_opt.target_warp_dir = getattr(cfg.data, "target_warp_dir", None)
+    hml3d_opt.target_warp_smooth = int(getattr(cfg.data, "target_warp_smooth", 9))
+    assert not (hml3d_opt.warp_dir and hml3d_opt.target_warp_dir), "warp_dir and target_warp_dir are alternatives"
+    train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split,
+                                           use_warp=bool(hml3d_opt.warp_dir or hml3d_opt.target_warp_dir))
     if hml3d_opt.warp_dir:
         print(f"DTW-aligned source for training: {hml3d_opt.warp_dir}")
+    if hml3d_opt.target_warp_dir:
+        print(f"target on the source's timeline for training: {hml3d_opt.target_warp_dir}")
     # source reconstruction task: training items only (val keeps its real edits so best.tar is picked on editing)
     train_dataset.recon_prob = float(getattr(cfg.training, "recon_prob", 0.0))
     if train_dataset.recon_prob > 0:

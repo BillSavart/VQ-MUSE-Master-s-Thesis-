@@ -3,6 +3,7 @@ import torch
 from torch.utils import data
 import os
 import numpy as np
+from dataset.target_warp import warp_target
 from tqdm import tqdm
 from torch.utils.data._utils.collate import default_collate
 import random
@@ -416,6 +417,11 @@ class HML3DMotionEditDataset(data.Dataset):
         # 12-10 DTW-aligned source (data.warp_dir, training set only): warp/<id>.npy gives, per frame of B, the frame
         # of A it matches (warp_labels.py); the item then carries it (slot WARP_SLOT, -1 = linear as before)
         self.warp_dir = getattr(opt, "warp_dir", None) if use_warp else None
+        # 12-11 target on the source's timeline (data.target_warp_dir, training set only): B's poses resampled along the
+        # same DTW warp onto A's timeline (dataset/target_warp.py); pairs without a warp (MotionFix, timing edits,
+        # HumanML3D) and validation/test keep B as it is
+        self.target_warp_dir = getattr(opt, "target_warp_dir", None) if use_warp else None
+        self.target_warp_smooth = int(getattr(opt, "target_warp_smooth", 9))
         self.motion_dir = getattr(opt, "motion_dir", pjoin(opt.root_dir, "HumanML3D", "new_joint_vecs"))
         self.text_dir = getattr(opt, "text_dir", pjoin(opt.root_dir, "HumanML3D", "texts"))
         self.data_dict, self.name_list = {}, []
@@ -594,6 +600,14 @@ class HML3DMotionEditDataset(data.Dataset):
             neg_tgt_motion = self.data_dict[neg_name][2]
             same_src_flag = 1
 
+        if has_source and not is_recon and self.target_warp_dir is not None:
+            wpath = pjoin(self.target_warp_dir, name + ".npy")
+            if os.path.exists(wpath):
+                w = np.load(wpath)
+                if len(w) == len(tgt_motion):
+                    tgt_motion = warp_target(tgt_motion, w, len(src_motion), smooth=self.target_warp_smooth)
+                    m_length = len(tgt_motion)
+
         if has_source:
             # edit pair, keep full len
             m_length = (m_length // self.unit_length) * self.unit_length
@@ -630,7 +644,7 @@ class HML3DMotionEditDataset(data.Dataset):
         item = (caption, src_motion, tgt_motion, m_length, has_source, src_m_length, same_src_text, same_src_flag,
                 same_tgt_motion, same_m_length, is_recon)
         if self.warp_dir is None:
-            return item
+            return item if self.target_warp_dir is None else item + (np.full(len(tgt_motion), -1.0, dtype=np.float32),)
         warp = np.full(len(tgt_motion), -1.0, dtype=np.float32)
         path = pjoin(self.warp_dir, name + ".npy")
         if has_source and not is_recon and os.path.exists(path):
