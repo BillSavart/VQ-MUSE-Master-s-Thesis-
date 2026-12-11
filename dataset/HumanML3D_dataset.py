@@ -422,6 +422,10 @@ class HML3DMotionEditDataset(data.Dataset):
         # HumanML3D) and validation/test keep B as it is
         self.target_warp_dir = getattr(opt, "target_warp_dir", None) if use_warp else None
         self.target_warp_smooth = int(getattr(opt, "target_warp_smooth", 9))
+        # 12-11 synthetic target (data.synth_target_dir, training set only; Bones-seed/analysis/pairing/
+        # compose_target.py): on A's timeline like the warped target, but the body groups the instruction does not
+        # mention come from A. Where a file exists it replaces the warped target; other pairs keep the 6e target.
+        self.synth_target_dir = getattr(opt, "synth_target_dir", None) if use_warp else None
         self.motion_dir = getattr(opt, "motion_dir", pjoin(opt.root_dir, "HumanML3D", "new_joint_vecs"))
         self.text_dir = getattr(opt, "text_dir", pjoin(opt.root_dir, "HumanML3D", "texts"))
         self.data_dict, self.name_list = {}, []
@@ -600,7 +604,11 @@ class HML3DMotionEditDataset(data.Dataset):
             neg_tgt_motion = self.data_dict[neg_name][2]
             same_src_flag = 1
 
-        if has_source and not is_recon and self.target_warp_dir is not None:
+        spath = pjoin(self.synth_target_dir, name + ".npy") if self.synth_target_dir else None
+        if has_source and not is_recon and spath is not None and os.path.exists(spath):
+            tgt_motion = np.load(spath).astype(np.float32)
+            m_length = len(tgt_motion)
+        elif has_source and not is_recon and self.target_warp_dir is not None:
             wpath = pjoin(self.target_warp_dir, name + ".npy")
             if os.path.exists(wpath):
                 w = np.load(wpath)

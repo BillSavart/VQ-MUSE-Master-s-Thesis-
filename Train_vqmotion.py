@@ -319,6 +319,9 @@ if __name__ == '__main__':
     # 12-11 target on the source's timeline (dataset/target_warp.py), training set only
     hml3d_opt.target_warp_dir = getattr(cfg.data, "target_warp_dir", None)
     hml3d_opt.target_warp_smooth = int(getattr(cfg.data, "target_warp_smooth", 9))
+    # 12-11 synthetic target (compose_target.py): unmentioned body groups from A; needs target_warp_dir for the rest
+    hml3d_opt.synth_target_dir = getattr(cfg.data, "synth_target_dir", None)
+    assert not hml3d_opt.synth_target_dir or hml3d_opt.target_warp_dir, "synth_target_dir goes with target_warp_dir"
     assert not (hml3d_opt.warp_dir and hml3d_opt.target_warp_dir), "warp_dir and target_warp_dir are alternatives"
     train_dataset = HML3DMotionEditDataset(hml3d_opt, mean, std, train_split,
                                            use_warp=bool(hml3d_opt.warp_dir or hml3d_opt.target_warp_dir))
@@ -326,6 +329,8 @@ if __name__ == '__main__':
         print(f"DTW-aligned source for training: {hml3d_opt.warp_dir}")
     if hml3d_opt.target_warp_dir:
         print(f"target on the source's timeline for training: {hml3d_opt.target_warp_dir}")
+    if hml3d_opt.synth_target_dir:
+        print(f"synthetic targets for training: {hml3d_opt.synth_target_dir}")
     # source reconstruction task: training items only (val keeps its real edits so best.tar is picked on editing)
     train_dataset.recon_prob = float(getattr(cfg.training, "recon_prob", 0.0))
     if train_dataset.recon_prob > 0:

@@ -46,6 +46,7 @@ def build_opt(cfg, device):
     opt.min_motion_length = int(getattr(cfg.data, "min_motion_length", 40))
     opt.warp_dir = None
     opt.target_warp_dir = getattr(cfg.data, "target_warp_dir", None)
+    opt.synth_target_dir = getattr(cfg.data, "synth_target_dir", None)  # 12-11 compose_target.py
     opt.target_warp_smooth = int(getattr(cfg.data, "target_warp_smooth", 9))
     return opt
 
@@ -153,6 +154,7 @@ def main():
     train_ds.recon_prob = args.recon_prob
     val_opt = copy.copy(opt)
     val_opt.target_warp_dir = None
+    val_opt.synth_target_dir = None
     val_ds = HML3DMotionEditDataset(val_opt, mean, std, args.val_split or pjoin(root, "val.txt"))
     tr_idx = np.flatnonzero(train_ds.get_task_flags())
     va_idx = np.flatnonzero(val_ds.get_task_flags())
