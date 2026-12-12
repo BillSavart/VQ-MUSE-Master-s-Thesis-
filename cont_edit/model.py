@@ -10,6 +10,16 @@ the decoder reads, T/4 steps of 512):
 z_src is A's latent on the output timeline (A resampled linearly to the output length, as VQ-MUSE's source canvas).
 Trained on targets in A's timing where available (dataset/target_warp.py), the delta is near zero wherever the
 instruction leaves the motion alone. Classifier-free guidance on the text.
+
+Warp head (12-12, optional: warp_layers > 0). Two takes of the same action are not in step, and a timing edit ("faster",
+"pause first") is a change of timing, which a residual on a uniformly stretched A expresses badly. With the warp head
+the editor first predicts where to read A for every output step (a monotone map from the output timeline to A's,
+trained on DTW matches of A and B), samples A there, and only then predicts the residual:
+
+    pos = warp(z_A stretched uniformly, instruction);  z_src = A read at pos;  z_out = z_src + scale * delta
+
+The target is B on its own timeline. In training the residual sees A read along the DTW match (teacher forcing), so
+the parts the instruction leaves alone line up with B and the residual stays small; the warp head learns the timing.
 """
 import math
 
@@ -37,6 +47,39 @@ def resample_batch(z, src_len, out_len, pad_to):
             out[k, :o] = resample_latent(z[k:k + 1, :s], o)[0]
     return out
 
+
+
+def sample_at(z, pos, src_len):
+    """z (N, T, C), pos (N, T') fractional positions in A's steps -> (N, T', C), linear interpolation (clamped to
+    each sample's [0, src_len - 1])."""
+    hi = (src_len.to(pos.device) - 1).clamp(min=0)
+    p = torch.minimum(pos.clamp(min=0), hi[:, None].to(pos.dtype))
+    i0 = p.floor().long()
+    i1 = torch.minimum(i0 + 1, hi[:, None])
+    f = (p - i0.to(p.dtype)).unsqueeze(-1).to(z.dtype)
+    c = z.shape[-1]
+    g0 = torch.gather(z, 1, i0.unsqueeze(-1).expand(-1, -1, c))
+    g1 = torch.gather(z, 1, i1.unsqueeze(-1).expand(-1, -1, c))
+    return g0 * (1 - f) + g1 * f
+
+
+def linear_positions(src_len, out_len, T):
+    """Uniform stretch with both ends fixed: output step j of out_len reads A at j (src_len - 1) / (out_len - 1)."""
+    j = torch.arange(T, device=src_len.device, dtype=torch.float32)[None]
+    s = (src_len - 1).clamp(min=0).float()[:, None]
+    o = (out_len - 1).clamp(min=1).float()[:, None]
+    return (j * s / o).minimum(s)
+
+
+def warp_from_logits(u, mask, src_len):
+    """Per-step logits (N, T) -> monotone positions in A's steps from 0 (first step) to src_len - 1 (last valid step):
+    softmax increments, cumulated. Zero logits give the uniform stretch (linear_positions)."""
+    u = u.float().masked_fill(mask <= 0, float("-inf"))
+    p = torch.softmax(u, -1).nan_to_num(0.0)
+    c = p.cumsum(-1)
+    p0 = p[:, :1]
+    frac = ((c - p0) / (1 - p0).clamp(min=1e-6)).clamp(0, 1)
+    return frac * (src_len - 1).clamp(min=0).float()[:, None] * mask
 
 def rope(x, pos):
     """Rotary position embedding on the last dim of x (N, H, T, D) at positions pos (T,)."""
@@ -83,23 +126,49 @@ class Block(nn.Module):
         h = self.n1(x) * (1 + s1) + b1
         q, k, v = (self._split(u) for u in self.qkv(h).chunk(3, -1))
         q, k = rope(q, pos), rope(k, pos)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask[:, None, None, :],
+        # 12-12: bool, so padded steps are hidden (a float 0/1 mask would only be added to the scores)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask.bool()[:, None, None, :],
                                            dropout_p=self.p if self.training else 0.0)
         x = x + g1 * self.drop(self.proj(a.transpose(1, 2).reshape(x.shape)))
         h = self.n2(x) * (1 + s2) + b2
         q = self._split(self.q2(h))
         k, v = (self._split(u) for u in self.kv2(text).chunk(2, -1))
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=text_mask[:, None, None, :],
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=text_mask.bool()[:, None, None, :],
                                            dropout_p=self.p if self.training else 0.0)
         x = x + g2 * self.drop(self.proj2(a.transpose(1, 2).reshape(x.shape)))
         h = self.n3(x) * (1 + s3) + b3
         return x + g3 * self.ff(h)
 
 
+
+class WarpHead(nn.Module):
+    """Where to read A for every output step: transformer over A stretched uniformly to the output length, with cross
+    attention to the instruction; one logit per step (zero-initialized, so it starts as the uniform stretch)."""
+
+    def __init__(self, latent_dim, d_model, layers, heads, ff, dropout):
+        super().__init__()
+        self.in_proj = nn.Linear(latent_dim, d_model)
+        self.cond = nn.Parameter(torch.zeros(1, d_model))
+        self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout) for _ in range(layers))
+        self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
+        self.out = nn.Linear(d_model, 1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, z_lin, text, text_mask, len_mask):
+        h = self.in_proj(z_lin)
+        temb = self.cond.expand(h.shape[0], -1)
+        pos = torch.arange(h.shape[1], device=h.device)
+        key = len_mask.bool()
+        for blk in self.blocks:
+            h = blk(h, temb, pos, key, text, text_mask)
+        return self.out(self.norm(h)).squeeze(-1)
+
 class ContEditor(nn.Module):
     def __init__(self, latent_dim=512, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1):
+                 text_drop=0.1, warp_layers=0):
         super().__init__()
+        self.warp = WarpHead(latent_dim, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
         self.latent_dim, self.text_drop = latent_dim, text_drop
         self.in_proj = nn.Linear(2 * latent_dim, d_model)
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
@@ -160,3 +229,32 @@ class ContEditor(nn.Module):
                 v_c = v_u + cfg_scale * (v_c - v_u)
             x = x + v_c / steps
         return (z_src + self.delta_scale * x) * len_mask[..., None]
+
+    def warp_positions(self, z_a, src_len, out_len, text_tok, text_mask, len_mask):
+        """Predicted positions in A's latent steps (N, T) for each output step; z_a (N, Ta, C) is A on its own timeline."""
+        T = len_mask.shape[1]
+        z_lin = sample_at(z_a, linear_positions(src_len, out_len, T), src_len) * len_mask[..., None]
+        text, tmask = self.encode_text(text_tok, text_mask)
+        return warp_from_logits(self.warp(z_lin / self.z_scale, text, tmask, len_mask), len_mask, src_len)
+
+    def warp_loss(self, z_a, src_len, out_len, pos_true, has_w, text_tok, text_mask, len_mask):
+        """Mean |predicted - DTW position| / (src_len - 1) over the valid steps of items with a DTW match."""
+        pos = self.warp_positions(z_a, src_len, out_len, text_tok, text_mask, len_mask)
+        w = len_mask * has_w.float()[:, None]
+        err = (pos - pos_true).abs() / (src_len - 1).clamp(min=1).float()[:, None]
+        return (err * w).sum() / w.sum().clamp(min=1)
+
+    @torch.no_grad()
+    def sample_warped(self, z_a, src_len, out_len, text_tok, text_mask, len_mask, steps=10, cfg_scale=2.0,
+                      warp_gamma=1.0, generator=None):
+        """Read A along the predicted warp (warp_gamma scales its departure from the uniform stretch; 0 = uniform),
+        then sample the residual. Returns (z_src, z_out)."""
+        T = len_mask.shape[1]
+        lin = linear_positions(src_len, out_len, T)
+        pos = lin
+        if self.warp is not None and warp_gamma != 0:
+            pos = lin + warp_gamma * (self.warp_positions(z_a, src_len, out_len, text_tok, text_mask, len_mask) - lin)
+            pos = torch.cummax(pos, -1).values
+        z_src = sample_at(z_a, pos, src_len) * len_mask[..., None]
+        return z_src, self.sample(z_src, text_tok, text_mask, len_mask, steps=steps, cfg_scale=cfg_scale,
+                                  generator=generator)

@@ -27,10 +27,10 @@ os.chdir(REPO)
 
 from configs.load_config import load_config  # noqa: E402
 from utils.get_opt import get_opt  # noqa: E402
-from dataset.HumanML3D_dataset import HML3DMotionEditDataset, make_collate_fn_dynamic  # noqa: E402
+from dataset.HumanML3D_dataset import HML3DMotionEditDataset, WARP_SLOT, make_collate_fn_dynamic  # noqa: E402
 from evaluator.eval_MotionEditing_HumanML3D import load_mean_std, load_vq_model  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
-from cont_edit.model import ContEditor, resample_batch  # noqa: E402
+from cont_edit.model import ContEditor, linear_positions, resample_batch, sample_at  # noqa: E402
 
 
 def build_opt(cfg, device):
@@ -111,6 +111,35 @@ def batch_latents(vq, batch, device, unit):
     return z_s, z_t, mask, list(caption)
 
 
+
+@torch.no_grad()
+def batch_latents_w(vq, batch, device, unit):
+    """Warp head: A's latent on its own timeline, B's on its own; DTW position in A's steps for every output step
+    (uniform stretch where an item has no DTW match); z_src = A read at those positions (teacher forcing)."""
+    caption, src, tgt, m_len, _, src_len = batch[:6]
+    src, tgt = src.to(device).float(), tgt.to(device).float()
+    m_len, src_len = m_len.to(device).long(), src_len.to(device).long()
+    z_a = vq.encode(src, src_len.clone())[1].transpose(1, 2)
+    z_t = vq.encode(tgt, m_len.clone())[1].transpose(1, 2)
+    nt, ns = m_len // unit, src_len // unit
+    T = int(nt.max())
+    mask = length_mask(nt, T)
+    lin = linear_positions(ns, nt, T)
+    pos, has_w = lin, torch.zeros(len(caption), dtype=torch.bool, device=device)
+    if len(batch) > WARP_SLOT and torch.is_tensor(batch[WARP_SLOT]) and batch[WARP_SLOT].dim() == 2:
+        w = batch[WARP_SLOT].to(device).float()  # (N, frames): A frame matched by each frame of B, -1 = none
+        has_w = w[:, 0] >= 0
+        if w.shape[1] < T * unit:
+            w = torch.cat([w, w[:, -1:].expand(-1, T * unit - w.shape[1])], 1)
+        p = (w[:, :T * unit].reshape(len(caption), T, unit).mean(-1) - (unit - 1) / 2) / unit
+        p = torch.minimum(p.clamp(min=0), (ns - 1).clamp(min=0)[:, None].float())
+        p = torch.cummax(p, -1).values
+        pos = torch.where(has_w[:, None], p, lin)
+    z_src = sample_at(z_a, pos, ns) * mask[..., None]
+    z_t = z_t[:, :T] * mask[..., None]
+    return z_src, z_t, mask, list(caption), (z_a, ns, nt, pos * mask, has_w)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cfg", required=True)
@@ -132,6 +161,11 @@ def main():
     ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (tests)")
     ap.add_argument("--val-batches", type=int, default=0, help="limit the val pass (tests)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--warp-head", type=int, default=0,
+                    help="12-12: layers of the warp head (0 = none): predict where to read A for every output step, "
+                         "trained on DTW matches (--warp-dir); the target is then B on its own timeline")
+    ap.add_argument("--warp-dir", default=None, help="warp_labels.py output for every training pair (timing pairs too)")
+    ap.add_argument("--warp-weight", type=float, default=1.0)
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -148,18 +182,28 @@ def main():
                        model_max_length=cfg.data.max_text_length)
 
     opt = build_opt(cfg, device)
+    if args.warp_head:
+        # B stays on its own timeline; the DTW match comes with every training item (dataset slot WARP_SLOT)
+        assert args.warp_dir, "--warp-head needs --warp-dir"
+        opt.warp_dir, opt.target_warp_dir, opt.synth_target_dir = args.warp_dir, None, None
     root = pjoin(cfg.data.root_dir, "HumanML3D")
     train_ds = HML3DMotionEditDataset(opt, mean, std, args.train_split or pjoin(root, "train.txt"),
-                                      use_warp=bool(opt.target_warp_dir))
+                                      use_warp=bool(opt.target_warp_dir or opt.warp_dir))
     train_ds.recon_prob = args.recon_prob
     val_opt = copy.copy(opt)
     val_opt.target_warp_dir = None
+    val_opt.warp_dir = None
     val_opt.synth_target_dir = None
     val_ds = HML3DMotionEditDataset(val_opt, mean, std, args.val_split or pjoin(root, "val.txt"))
     tr_idx = np.flatnonzero(train_ds.get_task_flags())
     va_idx = np.flatnonzero(val_ds.get_task_flags())
-    print(f"edit items: train {len(tr_idx)}, val {len(va_idx)}; target on A's timeline: {opt.target_warp_dir}",
-          flush=True)
+    print(f"edit items: train {len(tr_idx)}, val {len(va_idx)}; target on A's timeline: {opt.target_warp_dir}; "
+          f"warp head: {args.warp_head} layers, DTW matches {opt.warp_dir}", flush=True)
+
+    def latents(batch):
+        if args.warp_head:
+            return batch_latents_w(vq, batch, device, unit)
+        return batch_latents(vq, batch, device, unit) + (None,)
     collate = make_collate_fn_dynamic(int(getattr(cfg.data, "pad_multiple", 32)))
     tr_frames = [train_ds.item_frames(i) for i in range(len(train_ds))]
     va_frames = [val_ds.item_frames(i) for i in range(len(val_ds))]
@@ -172,7 +216,7 @@ def main():
 
     model = ContEditor(latent_dim=int(vq_cfg.quantizer.code_dim),
                        d_model=args.d_model, layers=args.layers, text_dim=int(cfg.text_embedder.dim_embed),
-                       text_drop=args.text_drop).to(device)
+                       text_drop=args.text_drop, warp_layers=args.warp_head).to(device)
     start_epoch, step, best = 0, 0, float("inf")
     latest = pjoin(args.out, "latest.tar")
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
@@ -189,7 +233,7 @@ def main():
         # data statistics from up to 40 training batches: latent scale and edit (B - A) scale
         zs, ds = [], []
         for k, batch in enumerate(tr_loader):
-            z_s, z_t, mask, _ = batch_latents(vq, batch, device, unit)
+            z_s, z_t, mask, _, _ = latents(batch)
             m = mask.bool()
             zs.append(z_s[m].float().cpu())
             ds.append((z_t - z_s)[m].float().cpu())
@@ -216,14 +260,19 @@ def main():
     for epoch in range(start_epoch, args.epochs):
         model.train()
         t0, run_loss, n_loss = time.time(), 0.0, 0
+        run_w, n_w = 0.0, 0
         for batch in tr_loader:
-            z_s, z_t, mask, captions = batch_latents(vq, batch, device, unit)
+            z_s, z_t, mask, captions, wx = latents(batch)
             with torch.no_grad():
                 tok, tmask = t5.get_text_embeddings(captions)
             for g in optim.param_groups:
                 g["lr"] = lr_at(step)
             with torch.autocast(**amp):
                 loss = model.loss(z_s, z_t, tok.float(), tmask.to(device), mask)
+                if wx is not None:
+                    wl = model.warp_loss(*wx[:4], wx[4], tok.float(), tmask.to(device), mask)
+                    run_w, n_w = run_w + float(wl), n_w + 1
+                    loss = loss + args.warp_weight * wl
             optim.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -235,7 +284,8 @@ def main():
             run_loss, n_loss = run_loss + float(loss), n_loss + 1
             if step % 200 == 0 or (args.max_steps and step <= 3):
                 print(f"epoch {epoch} step {step}/{total}: loss {run_loss / n_loss:.4f}, lr {lr_at(step):.2e}, "
-                      f"{n_loss / (time.time() - t0):.2f} it/s", flush=True)
+                      f"{n_loss / (time.time() - t0):.2f} it/s" + (f", warp {run_w / n_w:.4f}" if n_w else ""),
+                      flush=True)
             if args.max_steps and step >= args.max_steps:
                 break
         # validation: flow loss of the EMA weights on the val edits with fixed noise
@@ -245,7 +295,7 @@ def main():
         vl, vn = 0.0, 0
         with torch.no_grad():
             for k, batch in enumerate(va_loader):
-                z_s, z_t, mask, captions = batch_latents(vq, batch, device, unit)
+                z_s, z_t, mask, captions, wx = latents(batch)
                 tok, tmask = t5.get_text_embeddings(captions)
                 with torch.autocast(**amp):
                     l = ema.loss(z_s, z_t, tok.float(), tmask.to(device), mask)
