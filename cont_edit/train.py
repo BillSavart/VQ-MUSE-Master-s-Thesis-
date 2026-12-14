@@ -171,6 +171,11 @@ def main():
     ap.add_argument("--mask-head", type=int, default=0,
                     help="layers of the edit-region head (0 = none): per-step logit of where B departs from A")
     ap.add_argument("--mask-weight", type=float, default=0.1)
+    ap.add_argument("--contrast", type=float, default=0.0,
+                    help="12-15 weight of the instruction contrast (EditAnimate, arXiv 2612.15464; 0 = off): each item "
+                         "and its no-edit twin denoised from one shared high-noise input, see ContEditor.contrast_loss")
+    ap.add_argument("--contrast-frac", type=float, default=0.5, help="share of the items that get a twin per step")
+    ap.add_argument("--contrast-tmax", type=float, default=0.2, help="twins at t ~ U(0, tmax) (t = 0 is pure noise)")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -223,7 +228,8 @@ def main():
 
     model = ContEditor(latent_dim=int(vq_cfg.quantizer.code_dim),
                        d_model=args.d_model, layers=args.layers, text_dim=int(cfg.text_embedder.dim_embed),
-                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head).to(device)
+                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head,
+                       copy_token=args.contrast > 0).to(device)
     start_epoch, step, best = 0, 0, float("inf")
     latest = pjoin(args.out, "latest.tar")
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
@@ -269,6 +275,7 @@ def main():
         t0, run_loss, n_loss = time.time(), 0.0, 0
         run_w, n_w = 0.0, 0
         run_m, n_m = 0.0, 0
+        run_ic, n_ic = 0.0, 0
         for batch in tr_loader:
             z_s, z_t, mask, captions, wx = latents(batch)
             with torch.no_grad():
@@ -285,6 +292,11 @@ def main():
                     ml = model.mask_loss(z_s, z_t, tok.float(), tmask.to(device), mask)
                     run_m, n_m = run_m + float(ml), n_m + 1
                     loss = loss + args.mask_weight * ml
+                if args.contrast > 0:
+                    fm, ic = model.contrast_loss(z_s, z_t, tok.float(), tmask.to(device), mask,
+                                                 t_max=args.contrast_tmax, frac=args.contrast_frac)
+                    run_ic, n_ic = run_ic + float(ic), n_ic + 1
+                    loss = loss + fm + args.contrast * ic
             optim.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -297,7 +309,7 @@ def main():
             if step % 200 == 0 or (args.max_steps and step <= 3):
                 print(f"epoch {epoch} step {step}/{total}: loss {run_loss / n_loss:.4f}, lr {lr_at(step):.2e}, "
                       f"{n_loss / (time.time() - t0):.2f} it/s" + (f", warp {run_w / n_w:.4f}" if n_w else "")
-                      + (f", mask {run_m / n_m:.4f}" if n_m else ""),
+                      + (f", mask {run_m / n_m:.4f}" if n_m else "") + (f", ic {run_ic / n_ic:.4f}" if n_ic else ""),
                       flush=True)
             if args.max_steps and step >= args.max_steps:
                 break

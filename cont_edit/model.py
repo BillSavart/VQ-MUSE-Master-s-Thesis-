@@ -178,7 +178,7 @@ class WarpHead(nn.Module):
 
 class ContEditor(nn.Module):
     def __init__(self, latent_dim=512, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, warp_layers=0, mask_layers=0):
+                 text_drop=0.1, warp_layers=0, mask_layers=0, copy_token=False):
         super().__init__()
         self.warp = WarpHead(latent_dim, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
         # 12-14 where the edit happens: one logit per output step (same small transformer as the warp head)
@@ -188,6 +188,9 @@ class ContEditor(nn.Module):
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.text_proj = nn.Linear(text_dim, d_model)
         self.null_text = nn.Parameter(torch.zeros(1, 1, d_model))
+        # 12-15 instruction contrast (EditAnimate, arXiv 2612.15464): a learned "keep the motion as it is" text for
+        # the no-edit twin of each item; null_text keeps its meaning (any edit) for classifier-free guidance
+        self.copy_text = nn.Parameter(torch.zeros(1, 1, d_model)) if copy_token else None
         self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout) for _ in range(layers))
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
         self.out = nn.Linear(d_model, latent_dim)
@@ -227,6 +230,34 @@ class ContEditor(nn.Module):
         v = self.velocity(x_t, z_src, t, text, tmask, len_mask)
         err = ((v - (x1 - x0)) ** 2).mean(-1)
         return (err * len_mask).sum() / len_mask.sum().clamp(min=1)
+
+    def contrast_loss(self, z_src, z_tgt, text_tok, text_mask, len_mask, t_max=0.2, frac=0.5):
+        """Instruction contrast (EditAnimate, arXiv 2612.15464). A random `frac` of the items and their no-edit twins
+        (same A, delta 0, the copy text) are denoised from one shared input x_t = t * x1 / 2 + (1 - t) * eps at a
+        high noise level, t ~ U(0, t_max) (t = 0 is pure noise). Returns (fm, ic): the flow-matching loss of both
+        at that input, with targets (Y - x_t) / (1 - t), and |(f_edit - f_copy) - x1 / (1 - t)|^2. The target of ic
+        is the requested change itself, free of noise; everything that does not depend on the instruction cancels
+        in f_edit - f_copy, so only following the instruction lowers it (against the reference shortcut, where the
+        instruction is a small share of the plain loss)."""
+        sel = torch.rand(z_src.shape[0], device=z_src.device) < frac
+        if not bool(sel.any()):
+            zero = z_src.sum() * 0
+            return zero, zero
+        z_src, z_tgt, text_tok, text_mask, len_mask = (x[sel] for x in (z_src, z_tgt, text_tok, text_mask, len_mask))
+        m = z_src.shape[0]
+        x1 = (z_tgt - z_src) / self.delta_scale
+        t = torch.rand(m, device=x1.device) * t_max
+        tt = t[:, None, None]
+        x_t = tt * (0.5 * x1) + (1 - tt) * torch.randn_like(x1)
+        v_edit, v_copy = (x1 - x_t) / (1 - tt), -x_t / (1 - tt)
+        text, tmask = self.encode_text(text_tok, text_mask)
+        f_edit = self.velocity(x_t, z_src, t, text, tmask, len_mask)
+        copy = self.copy_text.expand(m, 1, -1)
+        f_copy = self.velocity(x_t, z_src, t, copy, torch.ones(m, 1, dtype=torch.bool, device=x1.device), len_mask)
+        den = len_mask.sum().clamp(min=1)
+        fm = (((f_edit - v_edit) ** 2 + (f_copy - v_copy) ** 2).mean(-1) / 2 * len_mask).sum() / den
+        ic = ((((f_edit - f_copy) - (v_edit - v_copy)) ** 2).mean(-1) * len_mask).sum() / den
+        return fm, ic
 
     @torch.no_grad()
     def sample(self, z_src, text_tok, text_mask, len_mask, steps=10, cfg_scale=2.0, generator=None):
