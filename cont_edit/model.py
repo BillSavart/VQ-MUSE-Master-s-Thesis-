@@ -178,9 +178,11 @@ class WarpHead(nn.Module):
 
 class ContEditor(nn.Module):
     def __init__(self, latent_dim=512, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, warp_layers=0):
+                 text_drop=0.1, warp_layers=0, mask_layers=0):
         super().__init__()
         self.warp = WarpHead(latent_dim, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
+        # 12-14 where the edit happens: one logit per output step (same small transformer as the warp head)
+        self.mask_head = WarpHead(latent_dim, d_model, mask_layers, heads, ff, dropout) if mask_layers > 0 else None
         self.latent_dim, self.text_drop = latent_dim, text_drop
         self.in_proj = nn.Linear(2 * latent_dim, d_model)
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
@@ -255,6 +257,28 @@ class ContEditor(nn.Module):
         w = len_mask * has_w.float()[:, None]
         err = (pos - pos_true).abs() / (src_len - 1).clamp(min=1).float()[:, None]
         return (err * w).sum() / w.sum().clamp(min=1)
+
+    def mask_logits(self, z_src, text_tok, text_mask, len_mask):
+        """Where B departs from A: one logit per output step, from A read along the timing (z_src) and the
+        instruction. Used at inference to put A back where the logit is low."""
+        text, tmask = self.encode_text(text_tok, text_mask)
+        return self.mask_head(z_src / self.z_scale, text, tmask, len_mask)
+
+    def mask_loss(self, z_src, z_tgt, text_tok, text_mask, len_mask, thr=0.2, dilate=1):
+        """Binary cross entropy against the steps where B departs from A on B's timeline: the per-step latent
+        distance |z_tgt - z_src|, min-max normalized within each motion, above thr, dilated by `dilate` steps (as
+        region_oracle.py marks the edit region in joint space)."""
+        with torch.no_grad():
+            d = (z_tgt - z_src).float().norm(dim=-1)
+            valid = len_mask.bool()
+            lo = torch.where(valid, d, torch.full_like(d, float("inf"))).amin(1, keepdim=True)
+            hi = torch.where(valid, d, torch.zeros_like(d)).amax(1, keepdim=True)
+            target = (((d - lo) / (hi - lo).clamp(min=1e-6)) > thr).float()
+            if dilate > 0:
+                target = F.max_pool1d(target[:, None], 2 * dilate + 1, stride=1, padding=dilate)[:, 0]
+        logit = self.mask_logits(z_src, text_tok, text_mask, len_mask).float()
+        bce = F.binary_cross_entropy_with_logits(logit, target, reduction="none")
+        return (bce * len_mask).sum() / len_mask.sum().clamp(min=1)
 
     @torch.no_grad()
     def sample_warped(self, z_a, src_len, out_len, text_tok, text_mask, len_mask, steps=10, cfg_scale=2.0,

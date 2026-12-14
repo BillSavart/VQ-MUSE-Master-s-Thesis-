@@ -168,6 +168,9 @@ def main():
                          "trained on DTW matches (--warp-dir); the target is then B on its own timeline")
     ap.add_argument("--warp-dir", default=None, help="warp_labels.py output for every training pair (timing pairs too)")
     ap.add_argument("--warp-weight", type=float, default=1.0)
+    ap.add_argument("--mask-head", type=int, default=0,
+                    help="layers of the edit-region head (0 = none): per-step logit of where B departs from A")
+    ap.add_argument("--mask-weight", type=float, default=0.1)
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -220,7 +223,7 @@ def main():
 
     model = ContEditor(latent_dim=int(vq_cfg.quantizer.code_dim),
                        d_model=args.d_model, layers=args.layers, text_dim=int(cfg.text_embedder.dim_embed),
-                       text_drop=args.text_drop, warp_layers=args.warp_head).to(device)
+                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head).to(device)
     start_epoch, step, best = 0, 0, float("inf")
     latest = pjoin(args.out, "latest.tar")
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
@@ -265,6 +268,7 @@ def main():
         model.train()
         t0, run_loss, n_loss = time.time(), 0.0, 0
         run_w, n_w = 0.0, 0
+        run_m, n_m = 0.0, 0
         for batch in tr_loader:
             z_s, z_t, mask, captions, wx = latents(batch)
             with torch.no_grad():
@@ -277,6 +281,10 @@ def main():
                     wl = model.warp_loss(*wx[:4], wx[4], tok.float(), tmask.to(device), mask)
                     run_w, n_w = run_w + float(wl), n_w + 1
                     loss = loss + args.warp_weight * wl
+                if model.mask_head is not None:
+                    ml = model.mask_loss(z_s, z_t, tok.float(), tmask.to(device), mask)
+                    run_m, n_m = run_m + float(ml), n_m + 1
+                    loss = loss + args.mask_weight * ml
             optim.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -288,7 +296,8 @@ def main():
             run_loss, n_loss = run_loss + float(loss), n_loss + 1
             if step % 200 == 0 or (args.max_steps and step <= 3):
                 print(f"epoch {epoch} step {step}/{total}: loss {run_loss / n_loss:.4f}, lr {lr_at(step):.2e}, "
-                      f"{n_loss / (time.time() - t0):.2f} it/s" + (f", warp {run_w / n_w:.4f}" if n_w else ""),
+                      f"{n_loss / (time.time() - t0):.2f} it/s" + (f", warp {run_w / n_w:.4f}" if n_w else "")
+                      + (f", mask {run_m / n_m:.4f}" if n_m else ""),
                       flush=True)
             if args.max_steps and step >= args.max_steps:
                 break
