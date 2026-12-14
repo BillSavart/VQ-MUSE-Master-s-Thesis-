@@ -16,6 +16,13 @@ one is zero-padded and masked. Loss as in MoMask's RVQ trainer with the config's
   --mode decoder   only the decoder learns; encoder and codebooks stay as they are, so the codes of every motion are
                    unchanged and a transformer trained on them still fits
   --mode all       encoder, decoder and the EMA codebooks all adapt (codes change: retrain the transformer)
+  --mode cont      no quantization: encoder and decoder learn to reconstruct through the continuous latent (the
+                   encoder output), for models that edit in that latent (a continuous editor needs no codes). The
+                   codebooks are kept but no longer match the encoder: do not use the result for token models
+  --mode cont-decoder  as cont with the encoder frozen: the latent stays the one the quantizer was fitted to
+  --latent-noise s  (cont modes) Gaussian noise of s x the batch latent std added before decoding, so the decoder
+                   also decodes latents a little off the encoder's (an editor's outputs are)
+In the cont modes the reported errors are through the continuous latent.
 
 Every --eval-every steps: mean joint position error (cm, the 21 root-relative joints of features 4:67) of each
 --val list, whole motions encoded and decoded one at a time. net_best.tar keeps the step with the lowest error on
@@ -96,15 +103,23 @@ def collate(items):
 
 
 @torch.no_grad()
-def joint_error_cm(vq, rows, mean, std, device):
+def decode_cont(vq, x, n):
+    """Reconstruction through the continuous latent: encoder -> decoder, no quantizer."""
+    return vq.decode(vq.encoder(vq.preprocess(x), n.clone()), n.clone())
+
+
+def joint_error_cm(vq, rows, mean, std, device, cont=False):
     errs = []
     for r in rows:
         raw = load_motion(r)
         raw = raw[:len(raw) // 4 * 4]
         x = torch.from_numpy((raw - mean) / std)[None].to(device)
         n = torch.tensor([x.shape[1]], device=device)
-        codes, _ = vq.encode(x, n.clone())
-        rec = vq.forward_decoder(codes, n.clone())[0].cpu().numpy() * std + mean
+        if cont:
+            rec = decode_cont(vq, x, n)[0].cpu().numpy() * std + mean
+        else:
+            codes, _ = vq.encode(x, n.clone())
+            rec = vq.forward_decoder(codes, n.clone())[0].cpu().numpy() * std + mean
         errs.append(np.linalg.norm((rec[:, 4:67] - raw[:, 4:67]).reshape(len(raw), 21, 3), axis=-1).mean() * 100)
     return float(np.mean(errs))
 
@@ -114,7 +129,8 @@ def main():
     p.add_argument("--vq-config", default="configs/residual_vqvae_hml.yaml")
     p.add_argument("--init", required=True)
     p.add_argument("--name", required=True)
-    p.add_argument("--mode", choices=("decoder", "all"), required=True)
+    p.add_argument("--mode", choices=("decoder", "all", "cont", "cont-decoder"), required=True)
+    p.add_argument("--latent-noise", type=float, default=0.0, help="cont modes: noise std, x the batch latent std")
     p.add_argument("--train-a", required=True)
     p.add_argument("--train-b", required=True)
     p.add_argument("--val", action="append", default=[], help="name=list.jsonl (repeatable)")
@@ -156,11 +172,16 @@ def main():
     new_cfg.exp.name = args.name
     OmegaConf.save(new_cfg, pjoin(out_dir, "..", f"{args.name}.yaml"))
 
-    if args.mode == "decoder":
+    cont = args.mode.startswith("cont")
+    if args.mode in ("decoder", "cont-decoder"):
         params = list(vq.decoder.parameters())
         for m in (vq.encoder, vq.quantizer):
             for q in m.parameters():
                 q.requires_grad_(False)
+    elif args.mode == "cont":
+        params = list(vq.encoder.parameters()) + list(vq.decoder.parameters())
+        for q in vq.quantizer.parameters():
+            q.requires_grad_(False)
     else:
         params = [q for q in vq.parameters() if q.requires_grad]
         # The checkpoint holds the codebook but not its EMA statistics (plain attributes, init=False), so the
@@ -173,7 +194,7 @@ def main():
 
     def set_train():
         vq.train()
-        if args.mode == "decoder":  # frozen parts: no dropout, no EMA codebook update
+        if args.mode in ("decoder", "cont-decoder"):  # frozen parts: no dropout, no EMA codebook update
             vq.encoder.eval()
             vq.quantizer.eval()
 
@@ -199,7 +220,8 @@ def main():
 
     def evaluate(step):
         vq.eval()
-        row = {"step": step, **{k: round(joint_error_cm(vq, v, mean, std, device), 3) for k, v in vals.items()}}
+        with torch.no_grad():
+            row = {"step": step, **{k: round(joint_error_cm(vq, v, mean, std, device, cont), 3) for k, v in vals.items()}}
         set_train()
         return row
 
@@ -214,7 +236,13 @@ def main():
         x, n = next(loader)
         x, n = x.to(device, non_blocking=True), n.to(device)
         mask = (torch.arange(x.shape[1], device=device)[None] < n[:, None]).float().unsqueeze(-1)
-        pred, commit, _ = vq(x, n.clone())
+        if cont:
+            lat = vq.encoder(vq.preprocess(x), n.clone())
+            # decode() zeroes the padding in place: give it a tensor of its own
+            lat = lat + args.latent_noise * lat.detach().std() * torch.randn_like(lat) if args.latent_noise > 0 else lat.clone()
+            pred, commit = vq.decode(lat, n.clone()), torch.zeros((), device=device)
+        else:
+            pred, commit, _ = vq(x, n.clone())
         denom = mask.sum() * x.shape[-1]
         rec = (F.smooth_l1_loss(pred, x, reduction="none") * mask).sum() / denom
         exp = (F.smooth_l1_loss(pred[..., 4:67], x[..., 4:67], reduction="none") * mask).sum() / (mask.sum() * 63)
