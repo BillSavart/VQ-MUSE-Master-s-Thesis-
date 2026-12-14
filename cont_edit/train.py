@@ -27,7 +27,7 @@ os.chdir(REPO)
 
 from configs.load_config import load_config  # noqa: E402
 from utils.get_opt import get_opt  # noqa: E402
-from dataset.HumanML3D_dataset import HML3DMotionEditDataset, WARP_SLOT, make_collate_fn_dynamic  # noqa: E402
+from dataset.HumanML3D_dataset import HML3DMotionEditDataset, RECON_TEXTS, WARP_SLOT, make_collate_fn_dynamic  # noqa: E402
 from evaluator.eval_MotionEditing_HumanML3D import load_mean_std, load_vq_model  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 from cont_edit.model import ContEditor, encode_latent, linear_positions, resample_batch, sample_at  # noqa: E402
@@ -173,9 +173,16 @@ def main():
     ap.add_argument("--mask-weight", type=float, default=0.1)
     ap.add_argument("--contrast", type=float, default=0.0,
                     help="12-15 weight of the instruction contrast (EditAnimate, arXiv 2612.15464; 0 = off): each item "
-                         "and its no-edit twin denoised from one shared high-noise input, see ContEditor.contrast_loss")
+                         "and its no-edit twin (a keep-unchanged instruction) denoised from one shared high-noise input, see "
+                         "ContEditor.contrast_loss")
     ap.add_argument("--contrast-frac", type=float, default=0.5, help="share of the items that get a twin per step")
     ap.add_argument("--contrast-tmax", type=float, default=0.2, help="twins at t ~ U(0, tmax) (t = 0 is pure noise)")
+    ap.add_argument("--pair", type=float, default=0.0,
+                    help="12-15 weight of the caption pair loss (MinPair, arXiv 2611.32549; 0 = off) against the "
+                         "instruction of another edit of the same source (dataset same-source negatives), see "
+                         "ContEditor.pair_loss; MinPair uses 0.05")
+    ap.add_argument("--pair-frac", type=float, default=1 / 3, help="at most this share of a batch gets a pair")
+    ap.add_argument("--pair-tau", type=float, default=0.1)
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -228,8 +235,11 @@ def main():
 
     model = ContEditor(latent_dim=int(vq_cfg.quantizer.code_dim),
                        d_model=args.d_model, layers=args.layers, text_dim=int(cfg.text_embedder.dim_embed),
-                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head,
-                       copy_token=args.contrast > 0).to(device)
+                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head).to(device)
+    if args.contrast > 0:  # the no-edit twins use the recon items' keep-unchanged instructions
+        with torch.no_grad():
+            copy_tok, copy_mask = t5.get_text_embeddings(list(RECON_TEXTS))
+        copy_tok, copy_mask = copy_tok.float(), copy_mask.to(device)
     start_epoch, step, best = 0, 0, float("inf")
     latest = pjoin(args.out, "latest.tar")
     optim = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
@@ -276,6 +286,7 @@ def main():
         run_w, n_w = 0.0, 0
         run_m, n_m = 0.0, 0
         run_ic, n_ic = 0.0, 0
+        run_p, n_p = 0.0, 0
         for batch in tr_loader:
             z_s, z_t, mask, captions, wx = latents(batch)
             with torch.no_grad():
@@ -293,10 +304,24 @@ def main():
                     run_m, n_m = run_m + float(ml), n_m + 1
                     loss = loss + args.mask_weight * ml
                 if args.contrast > 0:
-                    fm, ic = model.contrast_loss(z_s, z_t, tok.float(), tmask.to(device), mask,
+                    fm, ic = model.contrast_loss(z_s, z_t, tok.float(), tmask.to(device), mask, copy_tok, copy_mask,
                                                  t_max=args.contrast_tmax, frac=args.contrast_frac)
                     run_ic, n_ic = run_ic + float(ic), n_ic + 1
                     loss = loss + fm + args.contrast * ic
+                if args.pair > 0:
+                    # items with another edit of the same A (slot 7 flag, slot 6 its instruction); recon items too
+                    # (their negative is their own edit instruction)
+                    has = torch.as_tensor(batch[7]).bool().to(device)
+                    cand = torch.nonzero(has).flatten()
+                    cap = max(1, int(round(args.pair_frac * len(captions))))
+                    sel = cand[torch.randperm(len(cand), device=device)[:cap]] if len(cand) else cand
+                    if len(sel):
+                        with torch.no_grad():
+                            ntok, nmask = t5.get_text_embeddings([batch[6][i] for i in sel.tolist()])
+                        pl = model.pair_loss(z_s[sel], z_t[sel], tok.float()[sel], tmask.to(device)[sel],
+                                             ntok.float(), nmask.to(device), mask[sel], tau=args.pair_tau)
+                        run_p, n_p = run_p + float(pl), n_p + 1
+                        loss = loss + args.pair * pl
             optim.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -309,7 +334,8 @@ def main():
             if step % 200 == 0 or (args.max_steps and step <= 3):
                 print(f"epoch {epoch} step {step}/{total}: loss {run_loss / n_loss:.4f}, lr {lr_at(step):.2e}, "
                       f"{n_loss / (time.time() - t0):.2f} it/s" + (f", warp {run_w / n_w:.4f}" if n_w else "")
-                      + (f", mask {run_m / n_m:.4f}" if n_m else "") + (f", ic {run_ic / n_ic:.4f}" if n_ic else ""),
+                      + (f", mask {run_m / n_m:.4f}" if n_m else "") + (f", ic {run_ic / n_ic:.4f}" if n_ic else "")
+                      + (f", pair {run_p / n_p:.4f}" if n_p else ""),
                       flush=True)
             if args.max_steps and step >= args.max_steps:
                 break
