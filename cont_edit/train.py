@@ -183,6 +183,9 @@ def main():
                          "ContEditor.pair_loss; MinPair uses 0.05")
     ap.add_argument("--pair-frac", type=float, default=1 / 3, help="at most this share of a batch gets a pair")
     ap.add_argument("--pair-tau", type=float, default=0.1)
+    ap.add_argument("--pair-inbatch", action="store_true",
+                    help="items without another edit of the same source (all MotionFix items) take the instruction "
+                         "of another item of the batch as the negative; same-source items are picked first")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -315,9 +318,21 @@ def main():
                     cand = torch.nonzero(has).flatten()
                     cap = max(1, int(round(args.pair_frac * len(captions))))
                     sel = cand[torch.randperm(len(cand), device=device)[:cap]] if len(cand) else cand
+                    negs = [batch[6][i] for i in sel.tolist()]
+                    if args.pair_inbatch and len(sel) < cap and len(captions) > 1:
+                        # 12-15: MotionFix has one target per source, so the editor can tell the edit from A alone
+                        # (diagnostic: the instruction removes ~1 % of the null-text error there); another item's
+                        # instruction is the negative for the rest
+                        rest = torch.nonzero(~has).flatten()
+                        rest = rest[torch.randperm(len(rest), device=device)[:cap - len(sel)]]
+                        for i in rest.tolist():
+                            others = [j for j in range(len(captions)) if captions[j].lower() != captions[i].lower()]
+                            if others:
+                                negs.append(captions[random.choice(others)])
+                                sel = torch.cat([sel, torch.tensor([i], device=device)])
                     if len(sel):
                         with torch.no_grad():
-                            ntok, nmask = t5.get_text_embeddings([batch[6][i] for i in sel.tolist()])
+                            ntok, nmask = t5.get_text_embeddings(negs)
                         pl = model.pair_loss(z_s[sel], z_t[sel], tok.float()[sel], tmask.to(device)[sel],
                                              ntok.float(), nmask.to(device), mask[sel], tau=args.pair_tau)
                         run_p, n_p = run_p + float(pl), n_p + 1
