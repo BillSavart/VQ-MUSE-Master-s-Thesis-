@@ -28,6 +28,18 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def encode_latent(vq, x, lengths, mode="quant"):
+    """(N, T, 263) normalized motion -> (N, T / 4, C): the latent the editor works in.
+    quant  the VQ's quantized latent (the codes of every scale summed), as every editor so far
+    cont   the encoder output before quantization, for a VQ fine-tuned to decode it (train_vq_finetune.py --mode
+           cont / cont-decoder; set vq_latent: cont in the config). Padding steps are masked by the callers."""
+    if mode == "cont":
+        return vq.encoder(vq.preprocess(x), lengths.clone()).transpose(1, 2)
+    if mode != "quant":
+        raise ValueError(f"vq_latent must be quant or cont, not {mode}")
+    return vq.encode(x, lengths.clone())[1].transpose(1, 2)
+
+
 def resample_latent(z, n_out):
     """z (N, T, C) -> (N, n_out, C) by linear interpolation in time (per sample when n_out is a list)."""
     if isinstance(n_out, int):

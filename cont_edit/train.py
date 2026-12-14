@@ -30,7 +30,9 @@ from utils.get_opt import get_opt  # noqa: E402
 from dataset.HumanML3D_dataset import HML3DMotionEditDataset, WARP_SLOT, make_collate_fn_dynamic  # noqa: E402
 from evaluator.eval_MotionEditing_HumanML3D import load_mean_std, load_vq_model  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
-from cont_edit.model import ContEditor, linear_positions, resample_batch, sample_at  # noqa: E402
+from cont_edit.model import ContEditor, encode_latent, linear_positions, resample_batch, sample_at  # noqa: E402
+
+LATENT = "quant"  # set from the config in main()
 
 
 def build_opt(cfg, device):
@@ -101,8 +103,8 @@ def batch_latents(vq, batch, device, unit):
     caption, src, tgt, m_len, _, src_len = batch[:6]
     src, tgt = src.to(device).float(), tgt.to(device).float()
     m_len, src_len = m_len.to(device).long(), src_len.to(device).long()
-    z_s = vq.encode(src, src_len.clone())[1].transpose(1, 2)
-    z_t = vq.encode(tgt, m_len.clone())[1].transpose(1, 2)
+    z_s = encode_latent(vq, src, src_len, LATENT)
+    z_t = encode_latent(vq, tgt, m_len, LATENT)
     nt, ns = m_len // unit, src_len // unit
     T = int(nt.max())
     mask = length_mask(nt, T)
@@ -119,8 +121,8 @@ def batch_latents_w(vq, batch, device, unit):
     caption, src, tgt, m_len, _, src_len = batch[:6]
     src, tgt = src.to(device).float(), tgt.to(device).float()
     m_len, src_len = m_len.to(device).long(), src_len.to(device).long()
-    z_a = vq.encode(src, src_len.clone())[1].transpose(1, 2)
-    z_t = vq.encode(tgt, m_len.clone())[1].transpose(1, 2)
+    z_a = encode_latent(vq, src, src_len, LATENT)
+    z_t = encode_latent(vq, tgt, m_len, LATENT)
     nt, ns = m_len // unit, src_len // unit
     T = int(nt.max())
     mask = length_mask(nt, T)
@@ -173,6 +175,8 @@ def main():
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
     cfg = load_config(args.cfg)
+    global LATENT
+    LATENT = getattr(cfg, "vq_latent", "quant")  # quant (codes) or cont (encoder output), see encode_latent
     os.makedirs(args.out, exist_ok=True)
     mean, std = load_mean_std(cfg)
     vq, vq_cfg = load_vq_model(cfg, device)
