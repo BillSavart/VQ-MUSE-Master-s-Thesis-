@@ -1,0 +1,221 @@
+"""Train the rot30 editor (cont_edit/r30.py).
+
+    python cont_edit/r30_train.py --store <dir> --texts <dir> --train <ids> --val name=<ids> [--val name=<ids>] --out <dir>
+
+--repeat <first characters>=<n> draws the ids that start with them n times per epoch (e.g. a small data set in a mix).
+Checkpoints: best.tar (EMA, lowest mean of the val losses), latest.tar (to resume; removed by --clean at the end).
+"""
+import argparse
+import copy
+import math
+import os
+import random
+import sys
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
+
+from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate  # noqa: E402
+from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
+
+
+class Batches:
+    """items of similar length, at most max_items and max_tokens padded tokens, new grouping every epoch"""
+
+    def __init__(self, frames, patch, max_items, max_tokens, repeat=None, shuffle=True, seed=0):
+        self.tok = np.asarray(frames) // patch
+        self.idx = np.repeat(np.arange(len(frames)), repeat if repeat is not None else 1)
+        self.max_items, self.max_tokens, self.shuffle, self.rng = max_items, max_tokens, shuffle, random.Random(seed)
+        self.n = len(self._make(False))
+
+    def _make(self, shuffle):
+        idx = self.idx.copy()
+        if shuffle:
+            np.random.RandomState(self.rng.randrange(2 ** 31)).shuffle(idx)
+        out, chunk = [], self.max_items * 100 if self.shuffle else len(idx)
+        for s in range(0, len(idx), chunk):
+            part = idx[s:s + chunk]
+            cur, longest = [], 0
+            for i in part[np.argsort(self.tok[part], kind="stable")]:
+                longest = max(longest, self.tok[i])
+                if cur and (len(cur) >= self.max_items or longest * (len(cur) + 1) > self.max_tokens):
+                    out.append(cur)
+                    cur, longest = [], self.tok[i]
+                cur.append(int(i))
+            out.append(cur)
+        if shuffle:
+            self.rng.shuffle(out)
+        return out
+
+    def __iter__(self):
+        return iter(self._make(self.shuffle))
+
+    def __len__(self):
+        return self.n
+
+
+def read_ids(path):
+    return [x.strip() for x in open(path) if x.strip()]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--store", required=True)
+    ap.add_argument("--parts", default="bones,motionfix")
+    ap.add_argument("--texts", required=True)
+    ap.add_argument("--train", required=True)
+    ap.add_argument("--val", action="append", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--init", help="start from the EMA weights and data statistics of this checkpoint (fine-tuning)")
+    ap.add_argument("--repeat", action="append", default=[])
+    ap.add_argument("--steps", type=int, default=40000)
+    ap.add_argument("--epoch-steps", type=int, default=0, help="steps between validations (0 = a pass over the data)")
+    ap.add_argument("--max-items", type=int, default=128)
+    ap.add_argument("--max-tokens", type=int, default=4608)
+    ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument("--warmup", type=int, default=1000)
+    ap.add_argument("--patch", type=int, default=4)
+    ap.add_argument("--dims", type=int, default=256)
+    ap.add_argument("--dir-power", type=float, default=0.5, help="loss weight of a direction: (its std)^(2 power)")
+    ap.add_argument("--d-model", type=int, default=512)
+    ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--keep-prob", type=float, default=0.05)
+    ap.add_argument("--text-len", type=int, default=48)
+    ap.add_argument("--text-model", default="google/flan-t5-large")
+    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--clean", action="store_true")
+    args = ap.parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    dev = torch.device(args.device)
+    os.makedirs(args.out, exist_ok=True)
+
+    store = Store(args.store, args.parts.split(","))
+    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob)
+    vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch) for v in args.val}
+    for v in vals.values():
+        v.text = {i: t[:1] for i, t in v.text.items()}  # one fixed wording, so that the val loss is comparable
+    rep = np.ones(len(train), int)
+    for r in args.repeat:
+        head, n = r.split("=")
+        rep[[i.lstrip("M").startswith(head) for i in train.ids]] = int(n)
+    batches = Batches([train.frames(k) for k in range(len(train))], args.patch, args.max_items, args.max_tokens, rep,
+                      seed=args.seed)
+    print(f"training pairs {len(train)} ({int(rep.sum())} per epoch, {len(batches)} steps), val "
+          + ", ".join(f"{k} {len(v)}" for k, v in vals.items()), flush=True)
+    kw = dict(collate_fn=collate, num_workers=args.workers, pin_memory=dev.type == "cuda")
+    loader = DataLoader(train, batch_sampler=batches, persistent_workers=args.workers > 0, **kw)
+    vloaders = {k: DataLoader(v, batch_sampler=Batches([v.frames(i) for i in range(len(v))], args.patch, args.max_items,
+                                                       args.max_tokens, shuffle=False), **kw) for k, v in vals.items()}
+
+    t5 = T5TextEncoder(dev, local_files_only=False, from_pretrained=args.text_model, model_max_length=args.text_len)
+    bank = TextBank(t5, [c for d in [train, *vals.values()] for c in d.captions()], dev)
+    text_dim = next(iter(bank.at.values())).shape[1]
+    del t5
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    print(f"{len(bank.at)} captions encoded", flush=True)
+
+    conf = dict(patch=args.patch, dims=args.dims, d_model=args.d_model, layers=args.layers, dropout=args.dropout,
+                dir_power=args.dir_power, text_dim=text_dim)
+    model = R30Editor(**conf).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
+    step, best, latest = 0, float("inf"), os.path.join(args.out, "latest.tar")
+    if os.path.exists(latest):
+        ck = torch.load(latest, map_location=dev)
+        model.load_state_dict(ck["model"])
+        opt.load_state_dict(ck["optim"])
+        ema = copy.deepcopy(model)
+        ema.load_state_dict(ck["ema"])
+        step, best = ck["step"], ck["best"]
+        print(f"resumed at step {step}", flush=True)
+    else:
+        if args.init:
+            model.load_state_dict(torch.load(args.init, map_location=dev)["ema"])
+        else:
+            few = []
+            for x in loader:
+                few.append((x[1], x[2], x[4]))
+                if len(few) >= min(60, len(batches)):
+                    break
+            kept = model.fit(few)
+            print(f"{args.dims} directions keep {100 * kept:.2f} % of the change's energy", flush=True)
+        ema = copy.deepcopy(model)
+    ema.requires_grad_(False)
+    print(f"parameters {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M", flush=True)
+
+    def lr_at(s):
+        if s < args.warmup:
+            return args.lr * (s + 1) / args.warmup
+        return args.lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, (s - args.warmup) / max(1, args.steps - args.warmup)))))
+
+    amp = dict(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
+
+    def run(net, x):
+        cap, a, b, m, _ = x
+        a, b = a.to(dev, non_blocking=True), b.to(dev, non_blocking=True)
+        mask = (torch.arange(a.shape[1] // args.patch, device=dev)[None] < (m.to(dev) // args.patch)[:, None]).float()
+        with torch.autocast(**amp):
+            return net.loss(a, b, *bank(cap), mask)
+
+    every = args.epoch_steps or len(batches)
+    t0, acc, n = time.time(), 0.0, 0
+    model.train()
+    while step < args.steps:
+        for x in loader:
+            for g in opt.param_groups:
+                g["lr"] = lr_at(step)
+            loss = run(model, x)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            with torch.no_grad():
+                for p, q in zip(ema.parameters(), model.parameters()):
+                    p.lerp_(q, 1 - args.ema)
+            step, acc, n = step + 1, acc + float(loss), n + 1
+            if step % every == 0 or step >= args.steps:
+                state = torch.get_rng_state(), torch.cuda.get_rng_state_all() if dev.type == "cuda" else None
+                ema.eval()
+                res = {}
+                with torch.no_grad():
+                    for k, v in vloaders.items():
+                        torch.manual_seed(1234)
+                        ls = [(float(run(ema, y)), len(y[0])) for y in v for _ in range(2)]
+                        res[k] = sum(a * b for a, b in ls) / sum(b for _, b in ls)
+                torch.set_rng_state(state[0])
+                if state[1] is not None:
+                    torch.cuda.set_rng_state_all(state[1])
+                score = float(np.mean(list(res.values())))
+                tag = " (best)" if score < best else ""
+                print(f"step {step}/{args.steps}: train {acc / n:.4f}, val " + ", ".join(f"{k} {v:.4f}" for k, v in res.items())
+                      + f"{tag}, lr {lr_at(step):.1e}, {n / (time.time() - t0):.1f} it/s", flush=True)
+                meta = dict(conf=conf, args=vars(args), step=step, val=res)
+                if score < best:
+                    best = score
+                    torch.save(dict(ema=ema.state_dict(), **meta), os.path.join(args.out, "best.tar"))
+                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, **meta),
+                           latest + ".tmp")
+                os.replace(latest + ".tmp", latest)
+                t0, acc, n = time.time(), 0.0, 0
+                model.train()
+            if step >= args.steps:
+                break
+    torch.save(dict(ema=ema.state_dict(), conf=conf, args=vars(args), step=step), os.path.join(args.out, "last.tar"))
+    if args.clean:
+        os.remove(latest)
+    print("training done", flush=True)
+
+
+if __name__ == "__main__":
+    main()
