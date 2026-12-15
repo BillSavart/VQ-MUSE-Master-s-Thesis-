@@ -177,6 +177,8 @@ def main():
                          "ContEditor.contrast_loss")
     ap.add_argument("--contrast-frac", type=float, default=0.5, help="share of the items that get a twin per step")
     ap.add_argument("--contrast-tmax", type=float, default=0.2, help="twins at t ~ U(0, tmax) (t = 0 is pure noise)")
+    ap.add_argument("--text-dir", help="read the instructions from this texts/ folder instead of the data root's (e.g. "
+                    "extra wordings of the training instructions; one line is drawn per item and epoch)")
     ap.add_argument("--pair", type=float, default=0.0,
                     help="12-15 weight of the caption pair loss (MinPair, arXiv 2611.32549; 0 = off) against the "
                          "instruction of another edit of the same source (dataset same-source negatives), see "
@@ -204,6 +206,8 @@ def main():
                        model_max_length=cfg.data.max_text_length)
 
     opt = build_opt(cfg, device)
+    if args.text_dir:
+        opt.text_dir = args.text_dir
     if args.warp_head:
         # B stays on its own timeline; the DTW match comes with every training item (dataset slot WARP_SLOT)
         assert args.warp_dir, "--warp-head needs --warp-dir"
