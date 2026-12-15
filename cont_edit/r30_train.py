@@ -3,10 +3,13 @@
     python cont_edit/r30_train.py --store <dir> --texts <dir> --train <ids> --val name=<ids> [--val name=<ids>] --out <dir>
 
 --repeat <first characters>=<n> draws the ids that start with them n times per epoch (e.g. a small data set in a mix).
+--groups <json lines {id, group}> --group-cap <n>: every epoch draws at most n random items of a group (e.g. the takes of
+one pair), so that a few large groups do not lead the training; all items stay in use over the epochs.
 Checkpoints: best.tar (EMA, lowest mean of the val losses), latest.tar (to resume; removed by --clean at the end).
 """
 import argparse
 import copy
+import json
 import math
 import os
 import random
@@ -27,16 +30,24 @@ from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 class Batches:
     """items of similar length, at most max_items and max_tokens padded tokens, new grouping every epoch"""
 
-    def __init__(self, frames, patch, max_items, max_tokens, repeat=None, shuffle=True, seed=0):
+    def __init__(self, frames, patch, max_items, max_tokens, repeat=None, shuffle=True, seed=0, groups=None, cap=0):
         self.tok = np.asarray(frames) // patch
         self.idx = np.repeat(np.arange(len(frames)), repeat if repeat is not None else 1)
         self.max_items, self.max_tokens, self.shuffle, self.rng = max_items, max_tokens, shuffle, random.Random(seed)
+        self.members = None
+        if cap and groups is not None:
+            by = {}
+            for k, i in enumerate(self.idx):
+                by.setdefault(groups[i], []).append(k)
+            self.members, self.cap = [np.asarray(v) for v in by.values()], cap
         self.n = len(self._make(False))
 
     def _make(self, shuffle):
-        idx = self.idx.copy()
+        idx, r = self.idx.copy(), np.random.RandomState(self.rng.randrange(2 ** 31) if shuffle else 0)
+        if self.members is not None:
+            idx = idx[np.concatenate([v if len(v) <= self.cap else r.choice(v, self.cap, replace=False) for v in self.members])]
         if shuffle:
-            np.random.RandomState(self.rng.randrange(2 ** 31)).shuffle(idx)
+            r.shuffle(idx)
         out, chunk = [], self.max_items * 100 if self.shuffle else len(idx)
         for s in range(0, len(idx), chunk):
             part = idx[s:s + chunk]
@@ -73,6 +84,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", help="start from the EMA weights and data statistics of this checkpoint (fine-tuning)")
     ap.add_argument("--repeat", action="append", default=[])
+    ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
+    ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
     ap.add_argument("--steps", type=int, default=40000)
     ap.add_argument("--epoch-steps", type=int, default=0, help="steps between validations (0 = a pass over the data)")
     ap.add_argument("--max-items", type=int, default=128)
@@ -109,9 +122,15 @@ def main():
     for r in args.repeat:
         head, n = r.split("=")
         rep[[i.lstrip("M").startswith(head) for i in train.ids]] = int(n)
+    groups = None
+    if args.groups:
+        with open(args.groups) as f:
+            of = {r["id"]: r["group"] for r in map(json.loads, f)}
+        groups = [of.get(i, i) for i in train.ids]
     batches = Batches([train.frames(k) for k in range(len(train))], args.patch, args.max_items, args.max_tokens, rep,
-                      seed=args.seed)
-    print(f"training pairs {len(train)} ({int(rep.sum())} per epoch, {len(batches)} steps), val "
+                      seed=args.seed, groups=groups, cap=args.group_cap)
+    drawn = sum(len(b) for b in batches._make(False))
+    print(f"training pairs {len(train)} ({drawn} per epoch, {len(batches)} steps), val "
           + ", ".join(f"{k} {len(v)}" for k, v in vals.items()), flush=True)
     kw = dict(collate_fn=collate, num_workers=args.workers, pin_memory=dev.type == "cuda")
     loader = DataLoader(train, batch_sampler=batches, persistent_workers=args.workers > 0, **kw)
