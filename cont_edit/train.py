@@ -146,6 +146,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cfg", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--init", help="start from the EMA weights (and latent scales) of this checkpoint with a new "
+                    "optimizer and schedule (fine-tuning); ignored when --out already has a latest.tar")
     ap.add_argument("--train-split", default=None, help="default: <root>/HumanML3D/train.txt")
     ap.add_argument("--val-split", default=None, help="default: <root>/HumanML3D/val.txt")
     ap.add_argument("--epochs", type=int, default=30)
@@ -168,6 +170,9 @@ def main():
                          "trained on DTW matches (--warp-dir); the target is then B on its own timeline")
     ap.add_argument("--warp-dir", default=None, help="warp_labels.py output for every training pair (timing pairs too)")
     ap.add_argument("--warp-weight", type=float, default=1.0)
+    ap.add_argument("--own-warp", type=float, default=0.0,
+                    help="12-15 share of the items whose A is read along the EMA warp head's own prediction, as at test "
+                         "time, instead of the DTW match (which looks at B); 0 = always the match")
     ap.add_argument("--mask-head", type=int, default=0,
                     help="layers of the edit-region head (0 = none): per-step logit of where B departs from A")
     ap.add_argument("--mask-weight", type=float, default=0.1)
@@ -259,6 +264,12 @@ def main():
         ema.load_state_dict(ck["ema"])
         start_epoch, step, best = ck["epoch"] + 1, ck["step"], ck["best"]
         print(f"resumed from epoch {ck['epoch']} (step {step}, best val {best:.4f})", flush=True)
+    elif args.init:
+        ck = torch.load(args.init, map_location=device)
+        model.load_state_dict(ck["ema"])
+        ema = copy.deepcopy(model)
+        print(f"initialised from {os.path.basename(os.path.dirname(args.init))} epoch {ck['epoch']}: latent std "
+              f"{float(model.z_scale):.4f}, edit std {float(model.delta_scale):.4f}", flush=True)
     else:
         # data statistics from up to 40 training batches: latent scale and edit (B - A) scale
         zs, ds = [], []
@@ -298,6 +309,14 @@ def main():
             z_s, z_t, mask, captions, wx = latents(batch)
             with torch.no_grad():
                 tok, tmask = t5.get_text_embeddings(captions)
+            if args.own_warp > 0 and wx is not None:
+                # the residual otherwise only ever sees an A aligned with B's help, which no test input has
+                ema.eval()
+                with torch.no_grad(), torch.autocast(**amp):
+                    own = ema.warp_positions(*wx[:3], tok.float(), tmask.to(device), mask)
+                z_own = sample_at(wx[0], own.float(), wx[1]) * mask[..., None]
+                take = torch.rand(len(captions), device=device) < args.own_warp
+                z_s = torch.where(take[:, None, None], z_own, z_s)
             for g in optim.param_groups:
                 g["lr"] = lr_at(step)
             with torch.autocast(**amp):
