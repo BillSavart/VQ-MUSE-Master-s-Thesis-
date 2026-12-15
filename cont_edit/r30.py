@@ -10,6 +10,10 @@ Differences to cont_edit/model.py, each from a measured problem of that editor:
 - The flow variable has unit variance per direction, and the part of the velocity that a linear guess already gives is
   added by formula (precondition), so the network's capacity is not spent on passing the noise through.
 - Uniform noise levels: the instruction matters most near pure noise, where the logit-normal hardly draws.
+
+Timing (optional, warp_layers > 0): two takes of one action are not in step, and "faster" or "pause first" is a change of
+timing. A small head reads A (stretched uniformly) and the instruction and gives one speed per token; A is read along the
+resulting monotone path before the change is added. It learns from the DTW match of A and B (warp_labels.py).
 """
 import json
 import math
@@ -21,7 +25,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
 
-from cont_edit.model import Block, timestep_embedding
+from cont_edit.model import Block, WarpHead, timestep_embedding
 
 DIM = 269
 GROUPS = {"yaw": slice(0, 1), "root_xz": slice(1, 3), "root_y": slice(3, 4), "tilt": slice(4, 10),
@@ -77,6 +81,24 @@ def stretch(a, n):
     return y
 
 
+def read_at(a, pos, frames):
+    """a (N, Ta, 269) raw features, pos (N, T) fractional frames of A -> (N, T, 269); per-frame steps scale with the local
+    speed of the path, frames past an item's own length repeat its last one. The uniform path gives pad_to(stretch())."""
+    i = torch.minimum(pos.floor().long(), torch.full_like(pos, a.shape[1] - 1).long())
+    f = (pos - i).unsqueeze(-1)
+    j = (i + 1).clamp(max=a.shape[1] - 1)
+    c = a.shape[-1]
+    y = torch.gather(a, 1, i[..., None].expand(-1, -1, c)) * (1 - f) + torch.gather(a, 1, j[..., None].expand(-1, -1, c)) * f
+    at = torch.arange(pos.shape[1], device=a.device)[None]
+    ok = (at[:, :-1] < frames[:, None] - 1).float()  # the steps inside the item
+    d = (pos[:, 1:] - pos[:, :-1]) * ok
+    both = lambda v: nn.functional.pad(v, (1, 0)) + nn.functional.pad(v, (0, 1))  # noqa: E731
+    speed = both(d) / both(ok).clamp(min=1)
+    y = torch.where(torch.as_tensor(RATE, device=a.device), y * speed[..., None], y)
+    last = torch.minimum(at, frames[:, None] - 1)
+    return torch.gather(y, 1, last[..., None].expand(-1, -1, c))
+
+
 def pad_to(x, n):
     return x if len(x) >= n else np.concatenate([x, np.repeat(x[-1:], n - len(x), 0)])
 
@@ -89,7 +111,10 @@ def captions_of(text_dir, i):
 class EditPairs(Dataset):
     """(caption, A at B's length, B, frames), raw feature values, padded at the end to whole patches"""
 
-    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12):
+    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None):
+        """timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
+        every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)"""
+        self.timing = timing
         self.store, self.patch, self.keep_prob = store, patch, keep_prob
         self.ids = [i for i in ids if i in store.pairs and min(store.frames(i)) >= min_frames]
         self.text = {i: captions_of(text_dir, i) for i in self.ids}
@@ -114,21 +139,39 @@ class EditPairs(Dataset):
             b = a
         n = len(b)
         m = int(math.ceil(n / self.patch) * self.patch)
-        return caption, pad_to(stretch(a, n), m), pad_to(b, m), n
+        item = caption, pad_to(stretch(a, n), m), pad_to(b, m), n
+        if self.timing is None:
+            return item
+        pos, has = np.linspace(0, len(a) - 1, n), 1.0 if a is b or len(a) == n and np.array_equal(a, b) else 0.0
+        for folder, scale in self.timing if not has else ():
+            f = Path(folder) / f"{i}.npy"
+            if f.exists():
+                w = np.load(f) * scale
+                pos = np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(w)), w).clip(0, len(a) - 1)
+                pos, has = np.maximum.accumulate(pos), 1.0
+                break
+        return (*item, a, np.concatenate([pos, np.full(m - n, pos[-1])]).astype(np.float32), has)
 
 
 def collate(items):
     T = max(len(x[1]) for x in items)
     a, b = (torch.zeros(len(items), T, DIM) for _ in range(2))
-    for k, (_, x, y, _) in enumerate(items):
+    for k, (_, x, y, *_) in enumerate(items):
         a[k, :len(x)] = torch.from_numpy(x)
         b[k, :len(y)] = torch.from_numpy(y)
-    return [x[0] for x in items], a, b, torch.tensor([len(x[1]) for x in items]), torch.tensor([x[3] for x in items])
+    out = [x[0] for x in items], a, b, torch.tensor([len(x[1]) for x in items]), torch.tensor([x[3] for x in items])
+    if len(items[0]) == 4:
+        return out
+    raw, pos = torch.zeros(len(items), max(len(x[4]) for x in items), DIM), torch.zeros(len(items), T)
+    for k, x in enumerate(items):
+        raw[k], pos[k] = torch.from_numpy(pad_to(x[4], raw.shape[1])), float(x[5][-1])
+        pos[k, :len(x[5])] = torch.from_numpy(x[5])
+    return *out, raw, torch.tensor([len(x[4]) for x in items]), pos, torch.tensor([x[6] for x in items])
 
 
 class R30Editor(nn.Module):
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, dir_power=0.5):
+                 text_drop=0.1, dir_power=0.5, warp_layers=0):
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         token = patch * DIM
@@ -147,6 +190,7 @@ class R30Editor(nn.Module):
         self.register_buffer("std", torch.ones(DIM))
         self.register_buffer("basis", torch.eye(token)[:, :dims].clone())
         self.register_buffer("dir_std", torch.ones(dims))
+        self.warp = WarpHead(token, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
 
     # ---------------------------------------------------------------- features <-> tokens
     def tokens(self, x):
@@ -181,6 +225,26 @@ class R30Editor(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             d = (x.float() * self.dir_std) @ self.basis.T
             return d.reshape(d.shape[0], -1, DIM) * self.std
+
+    # ---------------------------------------------------------------- timing
+    def path(self, a_lin, src_len, frames, tok, tmask, mask):
+        """where to read A for every output frame: (N, T) positions from 0 to src_len - 1 at each item's last frame"""
+        text, tm = self.encode_text(tok, tmask)
+        u = self.warp(self.prepare(a_lin)[0], text, tm, mask).float()
+        T = a_lin.shape[1]
+        # one log speed per token, linear in between, so that the speed has no jumps
+        last = mask.sum(1).long().clamp(min=1) - 1
+        u = torch.where(mask.bool(), u, u.gather(1, last[:, None]))
+        u = nn.functional.interpolate(u[:, None], size=T, mode="linear", align_corners=False)[:, 0]
+        step = torch.arange(T - 1, device=u.device)[None] < (frames[:, None] - 1)
+        v = torch.softmax(u[:, :-1].masked_fill(~step, float("-inf")), -1).nan_to_num(0.0)
+        return torch.cat([torch.zeros_like(v[:, :1]), v.cumsum(1)], 1).clamp(max=1) * (src_len[:, None] - 1)
+
+    @staticmethod
+    def path_loss(pos, true, has, src_len, frames):
+        """mean distance to the DTW path as a share of A's length"""
+        w = (torch.arange(pos.shape[1], device=pos.device)[None] < frames[:, None]).float() * has[:, None]
+        return ((pos - true).abs() / (src_len[:, None] - 1).clamp(min=1) * w).sum() / w.sum().clamp(min=1)
 
     # ---------------------------------------------------------------- flow
     def encode_text(self, tok, mask, drop=None):

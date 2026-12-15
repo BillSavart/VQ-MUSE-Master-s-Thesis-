@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate  # noqa: E402
+from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -86,6 +86,10 @@ def main():
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
     ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
+    ap.add_argument("--warp-head", type=int, default=0, help="layers of the timing head (0 = none)")
+    ap.add_argument("--warp-dir", action="append", default=[], help="<folder>=<30 fps frames per label frame>")
+    ap.add_argument("--warp-weight", type=float, default=1.0)
+    ap.add_argument("--own-warp", type=float, default=0.5, help="share of items whose A is read along the EMA head's own path")
     ap.add_argument("--steps", type=int, default=40000)
     ap.add_argument("--epoch-steps", type=int, default=0, help="steps between validations (0 = a pass over the data)")
     ap.add_argument("--max-items", type=int, default=128)
@@ -114,8 +118,10 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     store = Store(args.store, args.parts.split(","))
-    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob)
-    vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch) for v in args.val}
+    timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
+    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing)
+    vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch,
+                                       timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
         v.text = {i: t[:1] for i, t in v.text.items()}  # one fixed wording, so that the val loss is comparable
     rep = np.ones(len(train), int)
@@ -147,6 +153,8 @@ def main():
 
     conf = dict(patch=args.patch, dims=args.dims, d_model=args.d_model, layers=args.layers, dropout=args.dropout,
                 dir_power=args.dir_power, text_dim=text_dim)
+    if args.warp_head:
+        conf["warp_layers"] = args.warp_head
     model = R30Editor(**conf).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step, best, latest = 0, float("inf"), os.path.join(args.out, "latest.tar")
@@ -164,7 +172,7 @@ def main():
         else:
             few = []
             for x in loader:
-                few.append((x[1], x[2], x[4]))
+                few.append((x[1] if len(x) == 5 else read_at(x[5], x[7], x[4]), x[2], x[4]))
                 if len(few) >= min(60, len(batches)):
                     break
             kept = model.fit(few)
@@ -180,12 +188,23 @@ def main():
 
     amp = dict(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
 
-    def run(net, x):
-        cap, a, b, m, _ = x
+    def run(net, x, own=1.0):
+        """own: share of the items read along the EMA timing head's path, as at test time (the others along the match)"""
+        cap, a, b, m, n = x[:5]
         a, b = a.to(dev, non_blocking=True), b.to(dev, non_blocking=True)
         mask = (torch.arange(a.shape[1] // args.patch, device=dev)[None] < (m.to(dev) // args.patch)[:, None]).float()
+        if net.warp is None:
+            with torch.autocast(**amp):
+                return net.loss(a, b, *bank(cap), mask)
+        raw, src, true, has = (y.to(dev, non_blocking=True) for y in x[5:])
+        n, text = n.to(dev), bank(cap)
         with torch.autocast(**amp):
-            return net.loss(a, b, *bank(cap), mask)
+            wl = net.path_loss(net.path(a, src, n, *text, mask), true, has, src, n)
+            with torch.no_grad():
+                mine = ema.path(a, src, n, *text, mask)
+                take = torch.rand(len(a), device=dev) < own
+                read = read_at(raw, torch.where(take[:, None], mine, true), n)
+            return net.loss(read, b, *text, mask) + args.warp_weight * wl
 
     every = args.epoch_steps or len(batches)
     t0, acc, n = time.time(), 0.0, 0
@@ -194,7 +213,7 @@ def main():
         for x in loader:
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
-            loss = run(model, x)
+            loss = run(model, x, args.own_warp)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

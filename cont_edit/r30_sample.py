@@ -15,7 +15,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate, finish  # noqa: E402
+from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate, finish, read_at  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -34,6 +34,7 @@ def main():
     ap.add_argument("--seed0", type=int, default=0, help="first seed")
     ap.add_argument("--average", type=int, default=1)
     ap.add_argument("--smooth", type=int, default=7)
+    ap.add_argument("--warp-gamma", type=float, default=1.0, help="timing head: 0 = A stretched uniformly, 1 = its path")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
@@ -43,6 +44,8 @@ def main():
     model.load_state_dict(ck["ema"])
     data = EditPairs(Store(args.store, args.parts.split(",")), [x.strip() for x in open(args.ids) if x.strip()],
                      args.texts, model.patch, min_frames=2)
+    if model.warp is not None:
+        data.timing = []  # also gives A on its own timeline
     data.text = {i: v[:1] for i, v in data.text.items()}  # the benchmark's own wording: the first line
     order = sorted(range(len(data)), key=data.frames)
     chunks = [order[s:s + args.batch] for s in range(0, len(order), args.batch)]
@@ -58,9 +61,16 @@ def main():
         for k in range(args.seeds):
             gen = torch.Generator(dev).manual_seed(1000 * (args.seed0 + k) + 7)
             for idx, x in zip(chunks, DataLoader(data, batch_sampler=chunks, collate_fn=collate)):
-                cap, a, _, m, n = x
+                cap, a, _, m, n = x[:5]
                 mask = (torch.arange(a.shape[1] // model.patch)[None] < (m // model.patch)[:, None]).float().to(dev)
                 tok, tm = bank(cap)
+                if model.warp is not None and args.warp_gamma != 0:
+                    with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"), torch.no_grad():
+                        src, nd = x[6].to(dev), n.to(dev)
+                        pos = model.path(a.to(dev), src, nd, tok, tm, mask)
+                    lin = torch.minimum(torch.arange(pos.shape[1], device=dev)[None] * ((src - 1) / (nd - 1).clamp(min=1))[:, None],
+                                        (src[:, None] - 1).float())
+                    a = read_at(x[5].to(dev), lin + args.warp_gamma * (pos - lin), nd).cpu()
                 with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
                     ch = sum(model.sample(a.to(dev), tok, tm, mask, args.steps, c, gen) for _ in range(args.average))
                 ch = (ch / args.average).float().cpu().numpy()
