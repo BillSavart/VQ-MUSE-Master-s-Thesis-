@@ -178,24 +178,55 @@ class WarpHead(nn.Module):
 
 class ContEditor(nn.Module):
     def __init__(self, latent_dim=512, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, warp_layers=0, mask_layers=0):
+                 text_drop=0.1, warp_layers=0, mask_layers=0, delta_dims=0):
         super().__init__()
         self.warp = WarpHead(latent_dim, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
         # 12-14 where the edit happens: one logit per output step (same small transformer as the warp head)
         self.mask_head = WarpHead(latent_dim, d_model, mask_layers, heads, ff, dropout) if mask_layers > 0 else None
         self.latent_dim, self.text_drop = latent_dim, text_drop
-        self.in_proj = nn.Linear(2 * latent_dim, d_model)
+        self.delta_dims = int(delta_dims)
+        dx = self.delta_dims or latent_dim  # channels of the flow variable
+        self.in_proj = nn.Linear(dx + latent_dim, d_model)
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.text_proj = nn.Linear(text_dim, d_model)
         self.null_text = nn.Parameter(torch.zeros(1, 1, d_model))
         self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout) for _ in range(layers))
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
-        self.out = nn.Linear(d_model, latent_dim)
+        self.out = nn.Linear(d_model, dx)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
         # data statistics (set once from training data, saved with the weights)
         self.register_buffer("z_scale", torch.ones(1))
         self.register_buffer("delta_scale", torch.ones(1))
+        if self.delta_dims:
+            # 12-16: the flow runs in the leading principal directions of the training edits, each at unit variance.
+            # With one scalar std over 512 channels, 90 % of the edit variance sat in 56 directions (mostly the root's,
+            # whose features the data's std weights 25x) and the rest of the loss was noise bookkeeping.
+            self.register_buffer("delta_basis", torch.eye(latent_dim)[:, :self.delta_dims].clone())
+            self.register_buffer("delta_dir_std", torch.ones(self.delta_dims))
+
+    def set_delta_basis(self, d):
+        """Fit the directions on training edits d (M, latent_dim); returns the share of their energy that is kept."""
+        d = d.double()
+        lam, w = torch.linalg.eigh(d.T @ d / len(d))
+        lam, w = lam.flip(0).clamp(min=0), w.flip(1)
+        k = self.delta_dims
+        self.delta_basis.copy_(w[:, :k].float())
+        self.delta_dir_std.copy_(lam[:k].sqrt().clamp(min=1e-4).float())
+        return float(lam[:k].sum() / lam.sum())
+
+    def to_x(self, delta):
+        """Latent change -> the flow's clean variable x1."""
+        if not self.delta_dims:
+            return delta / self.delta_scale
+        with torch.autocast(delta.device.type, enabled=False):  # the target must not be rounded to bf16
+            return (delta.float() @ self.delta_basis) / self.delta_dir_std
+
+    def to_delta(self, x):
+        if not self.delta_dims:
+            return self.delta_scale * x
+        with torch.autocast(x.device.type, enabled=False):
+            return (x.float() * self.delta_dir_std) @ self.delta_basis.T
 
     def encode_text(self, text_tok, text_mask, drop=None):
         """T5 tokens (N, L, text_dim), mask (N, L) -> (N, L', d), mask; drop (N,) bool -> the null text."""
@@ -215,17 +246,38 @@ class ContEditor(nn.Module):
             h = blk(h, temb, pos, len_mask, text, text_mask)
         return self.out(self.norm(h))
 
-    def loss(self, z_src, z_tgt, text_tok, text_mask, len_mask):
-        """Rectified flow on delta = (z_tgt - z_src) / delta_scale; mean squared error over valid steps."""
+    @staticmethod
+    def size_weight(x1, len_mask, power, floor=0.25):
+        """12-16 per-item weights r^-power, r = RMS of the normalized delta x1 over the item's valid steps (the whole
+        training set has r around 1), r clamped at floor, scaled so the step-weighted mean over the batch is 1. The
+        plain loss pays for a wrong direction with r^2, so small edits hardly count; power 2 makes it the relative
+        error. Items without any change (recon items, r = 0) keep the batch's mean weight."""
+        m = len_mask.float()
+        steps = m.sum(1)
+        r = (((x1.float() ** 2).mean(-1) * m).sum(1) / steps.clamp(min=1)).sqrt()
+        edit = (r > 1e-3) & (steps > 0)
+        w = torch.where(edit, r.clamp(min=floor) ** -power, torch.zeros_like(r))
+        mean = (w * steps).sum() / (edit * steps).sum().clamp(min=1)
+        return torch.where(edit, w / mean.clamp(min=1e-8), torch.ones_like(r))
+
+    def loss(self, z_src, z_tgt, text_tok, text_mask, len_mask, size_power=0.0, t_dist="logit"):
+        """Rectified flow on delta = (z_tgt - z_src) / delta_scale; mean squared error over valid steps.
+        size_power > 0: weighted per item by size_weight. t_dist (t = 0 is pure noise): logit = logit-normal, only 1.4 %
+        of the draws below 0.1, where sampling starts and the instruction decides the edit; uniform = U(0, 1)."""
         n = z_src.shape[0]
-        x1 = (z_tgt - z_src) / self.delta_scale
+        x1 = self.to_x(z_tgt - z_src)
         x0 = torch.randn_like(x1)
-        t = torch.sigmoid(torch.randn(n, device=x1.device))  # logit-normal time steps
+        if t_dist == "uniform":
+            t = torch.rand(n, device=x1.device)
+        else:
+            t = torch.sigmoid(torch.randn(n, device=x1.device))  # logit-normal time steps
         x_t = (1 - t[:, None, None]) * x0 + t[:, None, None] * x1
         drop = torch.rand(n, device=x1.device) < self.text_drop
         text, tmask = self.encode_text(text_tok, text_mask, drop)
         v = self.velocity(x_t, z_src, t, text, tmask, len_mask)
         err = ((v - (x1 - x0)) ** 2).mean(-1)
+        if size_power > 0:
+            err = err * self.size_weight(x1, len_mask, size_power)[:, None]
         return (err * len_mask).sum() / len_mask.sum().clamp(min=1)
 
     def contrast_loss(self, z_src, z_tgt, text_tok, text_mask, len_mask, copy_tok, copy_mask, t_max=0.2, frac=0.5):
@@ -243,7 +295,7 @@ class ContEditor(nn.Module):
             return zero, zero
         z_src, z_tgt, text_tok, text_mask, len_mask = (x[sel] for x in (z_src, z_tgt, text_tok, text_mask, len_mask))
         m = z_src.shape[0]
-        x1 = (z_tgt - z_src) / self.delta_scale
+        x1 = self.to_x(z_tgt - z_src)
         t = torch.rand(m, device=x1.device) * t_max
         tt = t[:, None, None]
         x_t = tt * (0.5 * x1) + (1 - tt) * torch.randn_like(x1)
@@ -274,7 +326,7 @@ class ContEditor(nn.Module):
             return z_src.sum() * 0
         z_src, z_tgt, text_tok, text_mask, neg_tok, neg_mask, len_mask, t = (
             x[keep] for x in (z_src, z_tgt, text_tok, text_mask, neg_tok, neg_mask, len_mask, t))
-        x1 = (z_tgt - z_src) / self.delta_scale
+        x1 = self.to_x(z_tgt - z_src)
         x0 = torch.randn_like(x1)
         tt = t[:, None, None]
         x_t = (1 - tt) * x0 + tt * x1
@@ -294,7 +346,7 @@ class ContEditor(nn.Module):
     def sample(self, z_src, text_tok, text_mask, len_mask, steps=10, cfg_scale=2.0, generator=None):
         """Euler steps from noise; returns z_src + delta_scale * delta (zeros past each length)."""
         n = z_src.shape[0]
-        x = torch.randn(z_src.shape, device=z_src.device, generator=generator)
+        x = torch.randn((*z_src.shape[:-1], self.delta_dims or self.latent_dim), device=z_src.device, generator=generator)
         text_c, mask_c = self.encode_text(text_tok, text_mask, torch.zeros(n, dtype=torch.bool, device=x.device))
         text_u, mask_u = self.encode_text(text_tok, text_mask, torch.ones(n, dtype=torch.bool, device=x.device))
         for i in range(steps):
@@ -304,7 +356,7 @@ class ContEditor(nn.Module):
                 v_u = self.velocity(x, z_src, t, text_u, mask_u, len_mask)
                 v_c = v_u + cfg_scale * (v_c - v_u)
             x = x + v_c / steps
-        return (z_src + self.delta_scale * x) * len_mask[..., None]
+        return (z_src + self.to_delta(x)) * len_mask[..., None]
 
     def warp_positions(self, z_a, src_len, out_len, text_tok, text_mask, len_mask):
         """Predicted positions in A's latent steps (N, T) for each output step; z_a (N, Ta, C) is A on its own timeline."""
@@ -351,7 +403,7 @@ class ContEditor(nn.Module):
         n = z_src.shape[0]
         text_c, mask_c = self.encode_text(text_tok, text_mask, torch.zeros(n, dtype=torch.bool, device=z_src.device))
         text_u, mask_u = self.encode_text(text_tok, text_mask, torch.ones(n, dtype=torch.bool, device=z_src.device))
-        y = torch.zeros_like(z_src)
+        y = torch.zeros((*z_src.shape[:-1], self.delta_dims or self.latent_dim), device=z_src.device)
         for k in range(steps):
             tk = k / steps
             if not t0 <= tk < t1:
@@ -361,7 +413,7 @@ class ContEditor(nn.Module):
             v_c = self.velocity(z, z_src, t, text_c, mask_c, len_mask)
             v_u = self.velocity(z, z_src, t, text_u, mask_u, len_mask)
             y = y + w * (v_c - v_u) / steps
-        return (z_src + self.delta_scale * y) * len_mask[..., None]
+        return (z_src + self.to_delta(y)) * len_mask[..., None]
 
     @torch.no_grad()
     def read_warped(self, z_a, src_len, out_len, text_tok, text_mask, len_mask, warp_gamma=1.0):

@@ -193,6 +193,13 @@ def main():
     ap.add_argument("--pair-inbatch", action="store_true",
                     help="items without another edit of the same source (all MotionFix items) take the instruction "
                          "of another item of the batch as the negative; same-source items are picked first")
+    ap.add_argument("--size-power", type=float, default=0.0,
+                    help="12-16 weight each item's flow loss by (size of its edit)^-power, see ContEditor.size_weight "
+                         "(0 = off; 2 = relative error). The val loss that picks best.tar uses it too")
+    ap.add_argument("--t-dist", choices=("logit", "uniform"), default="logit", help="12-16 noise levels of the flow loss")
+    ap.add_argument("--delta-dims", type=int, default=0,
+                    help="12-16 run the flow in this many principal directions of the training edits, each at unit "
+                         "variance (0 = all latent channels with one scalar std)")
     args = ap.parse_args()
 
     random.seed(args.seed)
@@ -247,7 +254,8 @@ def main():
 
     model = ContEditor(latent_dim=int(vq_cfg.quantizer.code_dim),
                        d_model=args.d_model, layers=args.layers, text_dim=int(cfg.text_embedder.dim_embed),
-                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head).to(device)
+                       text_drop=args.text_drop, warp_layers=args.warp_head, mask_layers=args.mask_head,
+                       delta_dims=args.delta_dims).to(device)
     if args.contrast > 0:  # the no-edit twins use the recon items' keep-unchanged instructions
         with torch.no_grad():
             copy_tok, copy_mask = t5.get_text_embeddings(list(RECON_TEXTS))
@@ -282,6 +290,9 @@ def main():
                 break
         model.z_scale.fill_(float(torch.cat(zs).std()))
         model.delta_scale.fill_(float(torch.cat(ds).std()))
+        if args.delta_dims:
+            kept = model.set_delta_basis(torch.cat(ds).to(device))
+            print(f"flow in {args.delta_dims} directions of the edits, {100 * kept:.1f} % of their energy", flush=True)
         print(f"latent std {float(model.z_scale):.4f}, edit std {float(model.delta_scale):.4f}", flush=True)
         ema = copy.deepcopy(model)
     ema.requires_grad_(False)
@@ -320,7 +331,8 @@ def main():
             for g in optim.param_groups:
                 g["lr"] = lr_at(step)
             with torch.autocast(**amp):
-                loss = model.loss(z_s, z_t, tok.float(), tmask.to(device), mask)
+                loss = model.loss(z_s, z_t, tok.float(), tmask.to(device), mask, size_power=args.size_power,
+                                  t_dist=args.t_dist)
                 if wx is not None:
                     wl = model.warp_loss(*wx[:4], wx[4], tok.float(), tmask.to(device), mask)
                     run_w, n_w = run_w + float(wl), n_w + 1
@@ -387,7 +399,8 @@ def main():
                 z_s, z_t, mask, captions, wx = latents(batch)
                 tok, tmask = t5.get_text_embeddings(captions)
                 with torch.autocast(**amp):
-                    l = ema.loss(z_s, z_t, tok.float(), tmask.to(device), mask)
+                    l = ema.loss(z_s, z_t, tok.float(), tmask.to(device), mask, size_power=args.size_power,
+                                  t_dist=args.t_dist)
                 vl, vn = vl + float(l) * len(captions), vn + len(captions)
                 if args.val_batches and k + 1 >= args.val_batches:
                     break
