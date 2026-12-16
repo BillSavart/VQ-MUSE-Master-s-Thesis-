@@ -281,14 +281,16 @@ class R30Editor(nn.Module):
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
-                 place=0.0):
+                 place=0.0, rhythm=0.0):
         """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
         place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
-        channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say."""
+        channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say.
+        rhythm > 0 (the weight of its loss): three more channels say how fast B moves relative to A (twice per token) and how
+        much further through its motion it is. They are only generated along, the output does not use them."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         token = patch * DIM
-        self.place, self.flow_dims = place, dims + (3 if place else 0)
+        self.place, self.rhythm, self.flow_dims = place, rhythm, dims + (3 if place else 0) + (3 if rhythm else 0)
         self.in_x, self.in_a = nn.Linear(self.flow_dims, d_model), nn.Linear(token, d_model)
         self.in_da = nn.Linear(dims, d_model)  # A in the change's own directions
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
@@ -310,6 +312,10 @@ class R30Editor(nn.Module):
         self.register_buffer("dir_std", torch.ones(dims))
         if place:
             self.register_buffer("place_std", torch.ones(3))
+        if rhythm:
+            if patch % 2:
+                raise ValueError("rhythm needs an even patch")
+            self.register_buffer("rhythm_std", torch.ones(3))
         self.warp = WarpHead(token, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
 
     # ---------------------------------------------------------------- features <-> tokens
@@ -323,6 +329,12 @@ class R30Editor(nn.Module):
             v = torch.cat([self.place_of(a, b)[torch.arange(a.shape[1] // self.patch)[None] < torch.ceil(ns[:, None] / self.patch)]
                            for a, b, ns in ((x.to(dev), y.to(dev), n.to(dev).cpu()) for x, y, n in batches)])
             self.place_std.copy_(self.place_std * (v ** 2).mean(0).sqrt().clamp(min=1e-3))
+        if self.rhythm:
+            v = []
+            for a, b, ns in batches:
+                m = torch.arange(a.shape[1] // self.patch)[None] < torch.ceil(ns[:, None] / self.patch)
+                v.append(self.rhythm_of(a.to(dev), b.to(dev), m.float().to(dev))[m.to(dev)])
+            self.rhythm_std.copy_(self.rhythm_std * (torch.cat(v) ** 2).mean(0).sqrt().clamp(min=1e-3))
         if self.ae is not None:
             self.mean.copy_(self.ae.mean)
             self.std.copy_(self.ae.std)
@@ -369,6 +381,20 @@ class R30Editor(nn.Module):
             d = d.reshape(d.shape[0], -1, self.patch, 3).mean(2)
             return torch.asinh(d / self.FINE) / self.place_std
 
+    SLOW = 0.003  # metres per frame (9 cm/s): mean joint speeds below this count as standing still
+
+    def rhythm_of(self, a, b, mask):
+        """how fast B moves relative to A: the log ratio of the mean joint speeds in each half of a token, and how much
+        further through its whole motion B is than A (0 .. 1): (N, T / patch, 3)"""
+        with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
+            half, on = self.patch // 2, mask.float().repeat_interleave(self.patch, 1)
+            sa, sb = (x[..., GROUPS["vel"]].float().unflatten(-1, (-1, 3)).norm(dim=-1).mean(-1) for x in (a, b))
+            ratio = ((sb.unflatten(1, (-1, half)).mean(-1) + self.SLOW) / (sa.unflatten(1, (-1, half)).mean(-1) + self.SLOW)).log()
+            ca, cb = ((s + 1e-4) * on for s in (sa, sb))
+            ca, cb = (c.cumsum(1) / c.sum(1, keepdim=True) for c in (ca, cb))
+            ahead = (cb - ca).unflatten(1, (-1, self.patch)).mean(-1)
+            return torch.cat([ratio.unflatten(1, (-1, 2)), ahead[..., None]], -1) / self.rhythm_std
+
     def place_frames(self, v, mask):
         """the three channels -> metres and radians at every frame (N, T, 3)"""
         with torch.autocast(v.device.type, enabled=False):
@@ -387,7 +413,8 @@ class R30Editor(nn.Module):
     def target(self, a, b, mask, za=None):
         """B - A as the flow's clean variable; za: code(a, mask) if known"""
         x = self._target(a, b, mask, za)
-        return torch.cat([x, self.place_of(a, b)], -1) if self.place else x
+        more = ([self.place_of(a, b)] if self.place else []) + ([self.rhythm_of(a, b, mask)] if self.rhythm else [])
+        return torch.cat([x, *more], -1) if more else x
 
     def _target(self, a, b, mask, za=None):
         if self.ae is None:
@@ -499,8 +526,10 @@ class R30Editor(nn.Module):
         err = (f - goal) ** 2
         if self.velocity_loss:  # the plain velocity error, as cont_edit/model.py: twice the weight at t = 0.5 (mean weight 1)
             err = err / (t ** 2 + (1 - t) ** 2)[:, None, None] * (2 / math.pi)
+        p = self.dims + (3 if self.place else 0)
         err = ((err[..., :self.dims] * (w / w.mean())).mean(-1)
-               + (self.place * err[..., self.dims:].mean(-1) if self.place else 0)) * mask
+               + (self.place * err[..., self.dims:p].mean(-1) if self.place else 0)
+               + (self.rhythm * err[..., p:].mean(-1) if self.rhythm else 0)) * mask
         if neg is not None:
             each = err.sum(1) / mask.sum(1).clamp(min=1)
             pair = err.sum() * 0
@@ -536,7 +565,7 @@ class R30Editor(nn.Module):
         for s in (1.0,) if scales is None else scales:
             out = self.change_of(a, s * x[..., :self.dims], mask)
             if self.place:  # three more columns: the place relative to A, for finish()
-                out = torch.cat([out, s * self.place_frames(x[..., self.dims:], mask)], -1)
+                out = torch.cat([out, s * self.place_frames(x[..., self.dims:self.dims + 3], mask)], -1)
             outs.append(out * full)
         return outs[0] if scales is None else outs
 
