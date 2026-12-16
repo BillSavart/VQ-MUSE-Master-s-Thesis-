@@ -87,6 +87,8 @@ def main():
                     "(r30.Described); 500 of them are kept for validation. Not together with --warp-head or --pair")
     ap.add_argument("--other-a", type=float, default=0.3, help="share of these draws whose A is some other clip")
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
+    ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
+    ap.add_argument("--ae-plain", action="store_true", help="the output is the decoded motion, not A + a difference of two")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
     ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
@@ -174,8 +176,13 @@ def main():
                 dir_power=args.dir_power, text_dim=text_dim, ff=args.ff)
     if args.warp_head:
         conf["warp_layers"] = args.warp_head
+    if args.ae:
+        ae = torch.load(args.ae, map_location=dev)
+        conf.update(ae=ae["conf"], ae_plain=args.ae_plain)
     model = R30Editor(**conf).to(dev)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
+    if args.ae:
+        model.ae.load_state_dict(ae["ema"])
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step, best, latest = 0, float("inf"), os.path.join(args.out, "latest.tar")
     if os.path.exists(latest):
         ck = torch.load(latest, map_location=dev)
@@ -192,7 +199,7 @@ def main():
                 raise SystemExit(f"--init does not fit: {lost}")
         elif args.stats:
             have = torch.load(args.stats, map_location=dev)["ema"]
-            model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std") else v
+            model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std") or k.startswith("ae.") else v
                                    for k, v in model.state_dict().items()})
         else:
             few = []

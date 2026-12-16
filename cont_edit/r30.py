@@ -25,6 +25,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset
 
+from cont_edit.ae30 import Auto30
 from cont_edit.model import Block, WarpHead, timestep_embedding
 
 DIM = 269
@@ -246,7 +247,8 @@ def collate(items):
 
 class R30Editor(nn.Module):
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, dir_power=0.5, warp_layers=0):
+                 text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False):
+        """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space"""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         token = patch * DIM
@@ -263,7 +265,11 @@ class R30Editor(nn.Module):
         # data statistics, fitted once and saved with the weights
         self.register_buffer("mean", torch.zeros(DIM))
         self.register_buffer("std", torch.ones(DIM))
-        self.register_buffer("basis", torch.eye(token)[:, :dims].clone())
+        self.ae = Auto30(**ae).requires_grad_(False) if ae else None
+        self.ae_plain = ae_plain
+        if ae and self.ae.patch != patch:
+            raise ValueError("patch must be the auto-encoder's")
+        self.register_buffer("basis", torch.eye(ae["latent"] if ae else token)[:, :dims].clone())
         self.register_buffer("dir_std", torch.ones(dims))
         self.warp = WarpHead(token, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
 
@@ -274,6 +280,16 @@ class R30Editor(nn.Module):
     def fit(self, batches):
         """batches: list of (A, B, frames); one std per feature group, then the change's principal directions"""
         dev = self.mean.device
+        if self.ae is not None:
+            self.mean.copy_(self.ae.mean)
+            self.std.copy_(self.ae.std)
+            c, m, e = 0, 0, 0.0
+            for a, b, ns in batches:
+                n = (torch.ceil(ns / self.patch) * self.patch).to(dev)
+                d = (self.ae.encode(b.to(dev), n) - self.ae.encode(a.to(dev), n)).cpu()
+                d = d[torch.arange(d.shape[1])[None] < torch.ceil(ns[:, None] / self.patch)].double()
+                c, m, e = c + d.T @ d, m + len(d), e + float((d ** 2).sum())
+            return self._directions(c / m)
         fr = torch.cat([b[k, :n] for _, b, ns in batches for k, n in enumerate(ns.tolist())]).double()
         self.mean.copy_(fr.mean(0).float())
         sd = fr.std(0)
@@ -285,7 +301,11 @@ class R30Editor(nn.Module):
             keep = torch.arange(d.shape[1])[None] < torch.ceil(ns[:, None] / self.patch)
             d = d[keep.to(d.device)].double()
             c, m, e = c + d.T @ d, m + len(d), e + float((d ** 2).sum())
-        lam, w = torch.linalg.eigh(c / m)
+        return self._directions(c / m)
+
+    def _directions(self, cov):
+        dev = self.mean.device
+        lam, w = torch.linalg.eigh(cov)
         lam, w = lam.flip(0).clamp(min=0), w.flip(1)
         self.basis.copy_(w[:, :self.dims].float().to(dev))
         self.dir_std.copy_(lam[:self.dims].sqrt().clamp(min=1e-4).float().to(dev))
@@ -296,6 +316,27 @@ class R30Editor(nn.Module):
         with torch.autocast(change.device.type, enabled=False):
             return self.tokens(change.float() / self.std) @ self.basis / self.dir_std
 
+    def target(self, a, b, mask):
+        """B - A as the flow's clean variable"""
+        if self.ae is None:
+            return self.to_x(b - a)
+        n = mask.sum(1) * self.patch
+        with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
+            return (self.ae.encode(b, n) - self.ae.encode(a, n)) @ self.basis / self.dir_std
+
+    def change_of(self, a, x, mask):
+        """the flow's variable -> the change of A in feature units. Whatever the auto-encoder loses of A stays A's, or with
+        ae_plain the output is the decoded motion itself"""
+        if self.ae is None:
+            return self.to_change(x)
+        with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
+            n, T = mask.sum(1), a.shape[1]
+            # the decoder looks past the end: always show it the last token 12 times more, whatever the batch's length
+            more = lambda v: self.ae.hold(nn.functional.pad(v, (0, 0, 0, 12)), n)  # noqa: E731
+            z = more(self.ae.encode(a, n * self.patch))
+            y = self.ae.decode(z + more((x.float() * self.dir_std) @ self.basis.T))[:, :T]
+            return y - (a if self.ae_plain else self.ae.decode(z)[:, :T])
+
     def to_change(self, x):
         with torch.autocast(x.device.type, enabled=False):
             d = (x.float() * self.dir_std) @ self.basis.T
@@ -305,7 +346,7 @@ class R30Editor(nn.Module):
     def path(self, a_lin, src_len, frames, tok, tmask, mask):
         """where to read A for every output frame: (N, T) positions from 0 to src_len - 1 at each item's last frame"""
         text, tm = self.encode_text(tok, tmask)
-        u = self.warp(self.prepare(a_lin)[0], text, tm, mask).float()
+        u = self.warp(self.prepare(a_lin, mask)[0], text, tm, mask).float()
         T = a_lin.shape[1]
         # one log speed per token, linear in between, so that the speed has no jumps
         last = mask.sum(1).long().clamp(min=1) - 1
@@ -329,10 +370,13 @@ class R30Editor(nn.Module):
             m = torch.cat([m & ~drop[:, None], drop[:, None]], 1)
         return t, m
 
-    def prepare(self, a):
+    def prepare(self, a, mask):
         """A's part of the input: normalized frames, and the same in the change's directions"""
         with torch.autocast(a.device.type, enabled=False):
             z = self.tokens((a.float() - self.mean) / self.std)
+            if self.ae is not None:
+                with torch.no_grad():
+                    return z, self.ae.encode(a, mask.sum(1) * self.patch) @ self.basis
             return z, z @ self.basis
 
     def net(self, x_t, cond, t, text, text_mask, mask):
@@ -353,7 +397,7 @@ class R30Editor(nn.Module):
         """neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
         2611.32549): the same noisy change must be explained better by its own instruction than by the other one,
         softplus((e+ - e-) / (tau e+)), so that the network has to read which edit is asked for"""
-        x1 = self.to_x(b - a)
+        x1 = self.target(a, b, mask)
         x0 = torch.randn_like(x1)
         t = torch.rand(len(a), device=a.device)
         tt = t[:, None, None]
@@ -362,7 +406,7 @@ class R30Editor(nn.Module):
         goal = (x1 - x0 - (2 * tt - 1) / s2 * x_t) * s2.sqrt()  # unit variance at every t
         drop = torch.rand(len(a), device=a.device) < self.text_drop
         text, tm = self.encode_text(tok, tmask, drop)
-        cond, n, rows = self.prepare(a), len(a), None
+        cond, n, rows = self.prepare(a, mask), len(a), None
         w = self.dir_std ** (2 * self.dir_power)
         if neg is not None:
             use = ~drop[neg[0]]
@@ -390,7 +434,7 @@ class R30Editor(nn.Module):
     @torch.no_grad()
     def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None):
         """-> the change (N, T, 269) in feature units"""
-        n, cond = len(a), self.prepare(a)
+        n, cond = len(a), self.prepare(a, mask)
         x = torch.randn(n, a.shape[1] // self.patch, self.dims, device=a.device, generator=generator)
         yes = torch.ones(n, dtype=torch.bool, device=a.device)
         tc, mc = self.encode_text(tok, tmask)
@@ -402,7 +446,7 @@ class R30Editor(nn.Module):
                 u = self.velocity(x, cond, t, tu, mu, mask)
                 v = u + cfg * (v - u)
             x = x + v / steps
-        return self.to_change(x) * mask.repeat_interleave(self.patch, 1)[..., None]
+        return self.change_of(a, x, mask) * mask.repeat_interleave(self.patch, 1)[..., None]
 
 
 def finish(a, change, strength=1.0, smooth=7):
