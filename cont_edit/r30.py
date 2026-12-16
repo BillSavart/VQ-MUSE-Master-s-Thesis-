@@ -148,6 +148,7 @@ class EditPairs(Dataset):
         self.ids = [i for i in ids if i in store.pairs and min(store.frames(i)) >= min_frames]
         self.text = {i: captions_of(text_dir, i) for i in self.ids}
         self.ids = [i for i in self.ids if self.text[i]]
+        self.length = {}  # id -> frames of the output instead of B's (sampling only: B itself is then blank)
         self.same_a = None
         if negatives:
             self.same_a = {}
@@ -161,7 +162,8 @@ class EditPairs(Dataset):
         return random.choice(self.text[random.choice(others)]) if others else None
 
     def frames(self, k):
-        return int(math.ceil(self.store.frames(self.ids[k])[1] / self.patch) * self.patch)
+        n = self.length.get(self.ids[k]) or self.store.frames(self.ids[k])[1]
+        return int(math.ceil(n / self.patch) * self.patch)
 
     def captions(self):
         out = {c for v in self.text.values() for c in v}
@@ -173,6 +175,8 @@ class EditPairs(Dataset):
     def __getitem__(self, k):
         i = self.ids[k]
         a, b = self.store.pair(i)
+        if i in self.length:
+            b = np.zeros((self.length[i], DIM), np.float32)
         caption = random.choice(self.text[i])
         neg = self.negative(i) if self.same_a is not None else None
         if self.keep_prob > 0 and random.random() < self.keep_prob:

@@ -3,8 +3,10 @@
     python cont_edit/r30_sample.py --ckpt <best.tar> --store <dir> --texts <dir> --ids <file> --out <dir> \
         --cfg 1.5,2.5 --strength 0.5,1 --seeds 1 [--average 4]
 Strengths share the sampled change. --average n: mean change of n samples.
+--lengths: the output's frames per edit, e.g. predicted ones, or "a" for A's own; default: B's (what the benchmarks give).
 """
 import argparse
+import json
 import os
 import sys
 
@@ -33,6 +35,7 @@ def main():
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--seed0", type=int, default=0, help="first seed")
     ap.add_argument("--average", type=int, default=1)
+    ap.add_argument("--lengths", help="jsonl of {id, frames}, or a")
     ap.add_argument("--smooth", type=int, default=7)
     ap.add_argument("--warp-gamma", type=float, default=1.0, help="timing head: 0 = A stretched uniformly, 1 = its path")
     ap.add_argument("--batch", type=int, default=64)
@@ -44,6 +47,12 @@ def main():
     model.load_state_dict(ck["ema"])
     data = EditPairs(Store(args.store, args.parts.split(",")), [x.strip() for x in open(args.ids) if x.strip()],
                      args.texts, model.patch, min_frames=2)
+    if args.lengths == "a":
+        data.length = {i: data.store.frames(i)[0] for i in data.ids}
+    elif args.lengths:
+        with open(args.lengths) as f:
+            rows = {r["id"]: r["frames"] for r in map(json.loads, f)}
+        data.length = {i: rows[i] for i in data.ids}  # an edit without a length is an error
     if model.warp is not None:
         data.timing = []  # also gives A on its own timeline
     data.text = {i: v[:1] for i, v in data.text.items()}  # the benchmark's own wording: the first line
