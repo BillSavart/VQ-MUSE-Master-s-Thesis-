@@ -168,6 +168,66 @@ class EditPairs(Dataset):
         return (*item, a, np.concatenate([pos, np.full(m - n, pos[-1])]).astype(np.float32), has)
 
 
+class Described(Dataset):
+    """single clips with descriptions, as "edits" of no motion at all (A = one fixed frame, the mean) or, for a share
+    other_a of the draws, of some other clip of about the same length: teaches the network what words look like as motion.
+    Same items as EditPairs without timing."""
+
+    def __init__(self, store, rows, patch=4, other_a=0.0, frames=(30, 600), captions=4, seed=0, rest=None):
+        """rows: {clip, captions}; captions: at most this many per clip (their text features stay in memory)"""
+        self.store, self.patch, self.other_a, r = store, patch, other_a, random.Random(seed)
+        rows = [x for x in rows if x["clip"] in store.at and frames[0] <= store.at[x["clip"]][2] <= frames[1]]
+        rows.sort(key=lambda x: store.at[x["clip"]][2])
+        self.ids = [x["clip"] for x in rows]
+        self.text = {x["clip"]: r.sample(x["captions"], min(captions, len(x["captions"]))) for x in rows}
+        if rest is None:
+            rest = np.mean([store.get(c).mean(0) for c in r.sample(self.ids, min(2000, len(self.ids)))], 0)
+            rest[RATE] = 0  # standing: no steps, no turning
+        self.rest = rest.astype(np.float32)
+
+    def frames(self, k):
+        return int(math.ceil(self.store.at[self.ids[k]][2] / self.patch) * self.patch)
+
+    def captions(self):
+        return sorted({c for v in self.text.values() for c in v})
+
+    def __len__(self):
+        return len(self.ids)
+
+    def __getitem__(self, k):
+        b = self.store.get(self.ids[k])
+        n = len(b)
+        m = int(math.ceil(n / self.patch) * self.patch)
+        a = np.repeat(self.rest[None], m, 0)
+        if random.random() < self.other_a:
+            j = min(max(k + random.randint(-500, 500), 0), len(self.ids) - 1)
+            a = pad_to(stretch(self.store.get(self.ids[j]), n), m)
+        return random.choice(self.text[self.ids[k]]), a, pad_to(b, m), n
+
+
+class Both(Dataset):
+    """several of the data sets above as one"""
+
+    def __init__(self, parts):
+        self.parts = parts
+        self.at = [(p, k) for p in parts for k in range(len(p))]
+        self.ids = [p.ids[k] for p, k in self.at]
+
+    def frames(self, k):
+        p, i = self.at[k]
+        return p.frames(i)
+
+    def captions(self):
+        return sorted({c for p in self.parts for c in p.captions()})
+
+    def __len__(self):
+        return len(self.at)
+
+    def __getitem__(self, k):
+        p, i = self.at[k]
+        return p[i]
+
+
 def collate(items):
     T = max(len(x[1]) for x in items)
     a, b = (torch.zeros(len(items), T, DIM) for _ in range(2))

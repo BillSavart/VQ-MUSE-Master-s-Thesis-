@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
+from cont_edit.r30 import Both, Described, EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -83,6 +83,10 @@ def main():
     ap.add_argument("--val", action="append", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", help="start from the EMA weights and data statistics of this checkpoint (fine-tuning)")
+    ap.add_argument("--described", help="json lines {clip, captions}: also train on single clips with their descriptions "
+                    "(r30.Described); 500 of them are kept for validation. Not together with --warp-head or --pair")
+    ap.add_argument("--other-a", type=float, default=0.3, help="share of these draws whose A is some other clip")
+    ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
     ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
@@ -130,6 +134,15 @@ def main():
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
         v.text = {i: t[:1] for i, t in v.text.items()}  # one fixed wording, so that the val loss is comparable
+    if args.described:
+        if args.warp_head or args.pair:
+            raise SystemExit("--described works without --warp-head and --pair only")
+        with open(args.described, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f]
+        random.Random(1).shuffle(rows)
+        more = Described(store, rows[500:], args.patch, args.other_a)
+        vals["described"] = Described(store, rows[:500], args.patch, captions=1, rest=more.rest)
+        train = Both([train, more])
     rep = np.ones(len(train), int)
     for r in args.repeat:
         head, n = r.split("=")
@@ -174,7 +187,13 @@ def main():
         print(f"resumed at step {step}", flush=True)
     else:
         if args.init:
-            model.load_state_dict(torch.load(args.init, map_location=dev)["ema"])
+            lost = model.load_state_dict(torch.load(args.init, map_location=dev)["ema"], strict=False)
+            if lost.unexpected_keys or any(not k.startswith("warp.") for k in lost.missing_keys):  # a new timing head is fine
+                raise SystemExit(f"--init does not fit: {lost}")
+        elif args.stats:
+            have = torch.load(args.stats, map_location=dev)["ema"]
+            model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std") else v
+                                   for k, v in model.state_dict().items()})
         else:
             few = []
             for x in loader:
