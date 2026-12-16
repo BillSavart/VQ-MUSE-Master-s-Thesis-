@@ -89,6 +89,7 @@ def main():
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
     ap.add_argument("--ae-plain", action="store_true", help="the output is the decoded motion, not A + a difference of two")
+    ap.add_argument("--place", type=float, default=0.0, help="weight of three more channels: where B is relative to A (0 = none)")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
     ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
@@ -174,6 +175,8 @@ def main():
 
     conf = dict(patch=args.patch, dims=args.dims, d_model=args.d_model, layers=args.layers, dropout=args.dropout,
                 dir_power=args.dir_power, text_dim=text_dim, ff=args.ff)
+    if args.place:
+        conf["place"] = args.place
     if args.warp_head:
         conf["warp_layers"] = args.warp_head
     if args.ae:
@@ -199,7 +202,7 @@ def main():
                 raise SystemExit(f"--init does not fit: {lost}")
         elif args.stats:
             have = torch.load(args.stats, map_location=dev)["ema"]
-            model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std") or k.startswith("ae.") else v
+            model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std", "place_std") or k.startswith("ae.") else v
                                    for k, v in model.state_dict().items()})
         else:
             few = []

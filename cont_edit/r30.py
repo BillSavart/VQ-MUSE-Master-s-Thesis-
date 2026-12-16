@@ -100,6 +100,33 @@ def read_at(a, pos, frames):
     return torch.gather(y, 1, last[..., None].expand(-1, -1, c))
 
 
+def route(x):
+    """(..., T, 269) features -> place on the floor (..., T, 2) and heading (..., T), both from 0 at the first frame"""
+    cum = lambda v: nn.functional.pad(torch.cumsum(v[..., :-1], -1), (1, 0))  # noqa: E731
+    yaw = cum(x[..., 0])
+    c, s = torch.cos(yaw), torch.sin(yaw)
+    return torch.stack([cum(x[..., 1] * c + x[..., 2] * s), cum(x[..., 2] * c - x[..., 1] * s)], -1), yaw
+
+
+def follow(out, a, d, sigma=6, trust=2.0):
+    """numpy: the edit `out` (T, 269) on the route of A + d, d (T, 3) = place and heading relative to A. Only slow
+    differences are corrected (Gaussian, sigma frames), so that the steps stay the edit's own. The farther d goes the less
+    it is trusted against the route that the steps add up to (half at `trust` metres): its scale is compressed."""
+    from scipy.ndimage import gaussian_filter1d
+    with torch.no_grad():
+        (p, yaw), (pa, ya) = (tuple(v.numpy() for v in route(torch.from_numpy(np.asarray(x, np.float64)))) for x in (out, a))
+    w = 1 / (1 + (np.linalg.norm(d[:, :2], axis=1).max() / trust) ** 2)
+    yaw = yaw + w * gaussian_filter1d(ya + d[:, 2] - yaw, sigma, mode="nearest")
+    p = p + w * gaussian_filter1d(pa + d[:, :2] - p, sigma, axis=0, mode="nearest")
+    p, yaw = p - p[:1], yaw - yaw[:1]
+    if len(out) > 1:
+        dp, c, s = np.diff(p, axis=0), np.cos(yaw[:-1]), np.sin(yaw[:-1])
+        out[:-1, 0] = np.diff(yaw)
+        out[:-1, 1], out[:-1, 2] = dp[:, 0] * c - dp[:, 1] * s, dp[:, 0] * s + dp[:, 1] * c
+        out[-1, :3] = out[-2, :3]
+    return out
+
+
 def pad_to(x, n):
     return x if len(x) >= n else np.concatenate([x, np.repeat(x[-1:], n - len(x), 0)])
 
@@ -247,19 +274,23 @@ def collate(items):
 
 class R30Editor(nn.Module):
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
-                 text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False):
-        """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space"""
+                 text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
+                 place=0.0):
+        """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
+        place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
+        channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         token = patch * DIM
-        self.in_x, self.in_a = nn.Linear(dims, d_model), nn.Linear(token, d_model)
+        self.place, self.flow_dims = place, dims + (3 if place else 0)
+        self.in_x, self.in_a = nn.Linear(self.flow_dims, d_model), nn.Linear(token, d_model)
         self.in_da = nn.Linear(dims, d_model)  # A in the change's own directions
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.text_proj = nn.Linear(text_dim, d_model)
         self.null_text = nn.Parameter(torch.zeros(1, 1, d_model))
         self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout) for _ in range(layers))
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
-        self.out = nn.Linear(d_model, dims)
+        self.out = nn.Linear(d_model, self.flow_dims)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
         # data statistics, fitted once and saved with the weights
@@ -271,6 +302,8 @@ class R30Editor(nn.Module):
             raise ValueError("patch must be the auto-encoder's")
         self.register_buffer("basis", torch.eye(ae["latent"] if ae else token)[:, :dims].clone())
         self.register_buffer("dir_std", torch.ones(dims))
+        if place:
+            self.register_buffer("place_std", torch.ones(3))
         self.warp = WarpHead(token, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
 
     # ---------------------------------------------------------------- features <-> tokens
@@ -280,6 +313,10 @@ class R30Editor(nn.Module):
     def fit(self, batches):
         """batches: list of (A, B, frames); one std per feature group, then the change's principal directions"""
         dev = self.mean.device
+        if self.place:
+            v = torch.cat([self.place_of(a, b)[torch.arange(a.shape[1] // self.patch)[None] < torch.ceil(ns[:, None] / self.patch)]
+                           for a, b, ns in ((x.to(dev), y.to(dev), n.to(dev).cpu()) for x, y, n in batches)])
+            self.place_std.copy_(self.place_std * (v ** 2).mean(0).sqrt().clamp(min=1e-3))
         if self.ae is not None:
             self.mean.copy_(self.ae.mean)
             self.std.copy_(self.ae.std)
@@ -316,8 +353,30 @@ class R30Editor(nn.Module):
         with torch.autocast(change.device.type, enabled=False):
             return self.tokens(change.float() / self.std) @ self.basis / self.dir_std
 
+    FINE = 0.1  # metres and radians: differences below this are kept on a linear scale, larger ones are compressed
+
+    def place_of(self, a, b):
+        """where B is relative to A, one value per token: (N, T / patch, 3)"""
+        with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
+            (pa, ya), (pb, yb) = route(a.float()), route(b.float())
+            d = torch.cat([pb - pa, (yb - ya)[..., None]], -1)
+            d = d.reshape(d.shape[0], -1, self.patch, 3).mean(2)
+            return torch.asinh(d / self.FINE) / self.place_std
+
+    def place_frames(self, v, mask):
+        """the three channels -> metres and radians at every frame (N, T, 3)"""
+        with torch.autocast(v.device.type, enabled=False):
+            d = torch.sinh((v.float() * self.place_std).clamp(-6, 6)) * self.FINE
+            last = mask.sum(1).long().clamp(min=1) - 1
+            d = torch.where(mask[..., None].bool(), d, d.gather(1, last[:, None, None].expand(-1, 1, 3)))
+            return nn.functional.interpolate(d.transpose(1, 2), scale_factor=self.patch, mode="linear", align_corners=False).transpose(1, 2)
+
     def target(self, a, b, mask):
         """B - A as the flow's clean variable"""
+        x = self._target(a, b, mask)
+        return torch.cat([x, self.place_of(a, b)], -1) if self.place else x
+
+    def _target(self, a, b, mask):
         if self.ae is None:
             return self.to_x(b - a)
         n = mask.sum(1) * self.patch
@@ -419,7 +478,9 @@ class R30Editor(nn.Module):
                 x_t, t, mask, goal = (torch.cat([x, x[rows]]) for x in (x_t, t, mask, goal))
                 cond = tuple(torch.cat([x, x[rows]]) for x in cond)
         f = self.net(x_t, cond, t, text, tm, mask).float()
-        err = ((f - goal) ** 2 * (w / w.mean())).mean(-1) * mask
+        err = (f - goal) ** 2
+        err = ((err[..., :self.dims] * (w / w.mean())).mean(-1)
+               + (self.place * err[..., self.dims:].mean(-1) if self.place else 0)) * mask
         if neg is not None:
             each = err.sum(1) / mask.sum(1).clamp(min=1)
             pair = err.sum() * 0
@@ -435,7 +496,7 @@ class R30Editor(nn.Module):
     def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None):
         """-> the change (N, T, 269) in feature units"""
         n, cond = len(a), self.prepare(a, mask)
-        x = torch.randn(n, a.shape[1] // self.patch, self.dims, device=a.device, generator=generator)
+        x = torch.randn(n, a.shape[1] // self.patch, self.flow_dims, device=a.device, generator=generator)
         yes = torch.ones(n, dtype=torch.bool, device=a.device)
         tc, mc = self.encode_text(tok, tmask)
         tu, mu = self.encode_text(tok, tmask, yes)
@@ -444,17 +505,26 @@ class R30Editor(nn.Module):
             v = self.velocity(x, cond, t, tc, mc, mask)
             if cfg != 1.0:
                 u = self.velocity(x, cond, t, tu, mu, mask)
-                v = u + cfg * (v - u)
+                w = torch.full((self.flow_dims,), float(cfg), device=a.device)
+                w[self.dims:] = 1.0  # no guidance on the place: it would push the route too far (checked on validation)
+                v = u + w * (v - u)
             x = x + v / steps
-        return self.change_of(a, x, mask) * mask.repeat_interleave(self.patch, 1)[..., None]
+        out = self.change_of(a, x[..., :self.dims], mask)
+        if self.place:  # three more columns: the place relative to A, for finish()
+            out = torch.cat([out, self.place_frames(x[..., self.dims:], mask)], -1)
+        return out * mask.repeat_interleave(self.patch, 1)[..., None]
 
 
 def finish(a, change, strength=1.0, smooth=7):
-    """numpy (T, 269): A + the smoothed change (Savitzky-Golay over the patches' edges)"""
+    """numpy (T, 269): A + the smoothed change (Savitzky-Golay over the patches' edges); change with three more columns:
+    on the route they give"""
+    d, change = change[:, DIM:], change[:, :DIM]
     if smooth and len(a) >= smooth:
         from scipy.signal import savgol_filter
         change = savgol_filter(change, smooth, 2, axis=0)
     out = a + strength * change
+    if d.shape[1]:
+        out = follow(out, a, strength * d)
     out[:, GROUPS["contact"]] = out[:, GROUPS["contact"]].clip(0, 1)
     return out.astype(np.float32)
 
