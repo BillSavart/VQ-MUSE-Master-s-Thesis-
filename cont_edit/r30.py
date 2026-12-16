@@ -277,6 +277,8 @@ def collate(items):
 
 
 class R30Editor(nn.Module):
+    velocity_loss = False  # training only, set by r30_train.py on the trained copy: validation losses stay comparable
+
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
                  place=0.0):
@@ -495,6 +497,8 @@ class R30Editor(nn.Module):
                 cond = tuple(torch.cat([x, x[rows]]) for x in cond)
         f = self.net(x_t, cond, t, text, tm, mask).float()
         err = (f - goal) ** 2
+        if self.velocity_loss:  # the plain velocity error, as cont_edit/model.py: twice the weight at t = 0.5 (mean weight 1)
+            err = err / (t ** 2 + (1 - t) ** 2)[:, None, None] * (2 / math.pi)
         err = ((err[..., :self.dims] * (w / w.mean())).mean(-1)
                + (self.place * err[..., self.dims:].mean(-1) if self.place else 0)) * mask
         if neg is not None:

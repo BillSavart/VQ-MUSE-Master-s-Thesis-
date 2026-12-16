@@ -96,6 +96,7 @@ def main():
     ap.add_argument("--warp-head", type=int, default=0, help="layers of the timing head (0 = none)")
     ap.add_argument("--warp-dir", action="append", default=[], help="<folder>=<30 fps frames per label frame>")
     ap.add_argument("--warp-weight", type=float, default=1.0)
+    ap.add_argument("--velocity-loss", action="store_true", help="plain velocity error instead of the unit-variance target's")
     ap.add_argument("--own-warp", type=float, default=0.5, help="share of items whose A is read along the EMA head's own path")
     ap.add_argument("--pair", type=float, default=0.0, help="weight of the pair loss against wrong instructions (0 = off)")
     ap.add_argument("--pair-frac", type=float, default=1 / 3, help="at most this share of a batch gets a wrong instruction")
@@ -213,6 +214,7 @@ def main():
             kept = model.fit(few)
             print(f"{args.dims} directions keep {100 * kept:.2f} % of the change's energy", flush=True)
         ema = copy.deepcopy(model)
+    model.velocity_loss = args.velocity_loss
     ema.requires_grad_(False)
     print(f"parameters {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M", flush=True)
 
