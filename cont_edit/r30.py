@@ -371,17 +371,24 @@ class R30Editor(nn.Module):
             d = torch.where(mask[..., None].bool(), d, d.gather(1, last[:, None, None].expand(-1, 1, 3)))
             return nn.functional.interpolate(d.transpose(1, 2), scale_factor=self.patch, mode="linear", align_corners=False).transpose(1, 2)
 
-    def target(self, a, b, mask):
-        """B - A as the flow's clean variable"""
-        x = self._target(a, b, mask)
+    def code(self, a, mask):
+        """the auto-encoder's latent of A (None without one); the loss needs it twice, so it is computed once"""
+        if self.ae is None:
+            return None
+        with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
+            return self.ae.encode(a, mask.sum(1) * self.patch)
+
+    def target(self, a, b, mask, za=None):
+        """B - A as the flow's clean variable; za: code(a, mask) if known"""
+        x = self._target(a, b, mask, za)
         return torch.cat([x, self.place_of(a, b)], -1) if self.place else x
 
-    def _target(self, a, b, mask):
+    def _target(self, a, b, mask, za=None):
         if self.ae is None:
             return self.to_x(b - a)
-        n = mask.sum(1) * self.patch
+        za = self.code(a, mask) if za is None else za
         with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
-            return (self.ae.encode(b, n) - self.ae.encode(a, n)) @ self.basis / self.dir_std
+            return (self.code(b, mask) - za) @ self.basis / self.dir_std
 
     def change_of(self, a, x, mask):
         """the flow's variable -> the change of A in feature units. Whatever the auto-encoder loses of A stays A's, or with
@@ -405,7 +412,7 @@ class R30Editor(nn.Module):
     def path(self, a_lin, src_len, frames, tok, tmask, mask):
         """where to read A for every output frame: (N, T) positions from 0 to src_len - 1 at each item's last frame"""
         text, tm = self.encode_text(tok, tmask)
-        u = self.warp(self.prepare(a_lin, mask)[0], text, tm, mask).float()
+        u = self.warp(self.frames_of(a_lin), text, tm, mask).float()
         T = a_lin.shape[1]
         # one log speed per token, linear in between, so that the speed has no jumps
         last = mask.sum(1).long().clamp(min=1) - 1
@@ -429,14 +436,18 @@ class R30Editor(nn.Module):
             m = torch.cat([m & ~drop[:, None], drop[:, None]], 1)
         return t, m
 
-    def prepare(self, a, mask):
-        """A's part of the input: normalized frames, and the same in the change's directions"""
+    def frames_of(self, a):
+        """A's normalized frames, one row per token"""
         with torch.autocast(a.device.type, enabled=False):
-            z = self.tokens((a.float() - self.mean) / self.std)
-            if self.ae is not None:
-                with torch.no_grad():
-                    return z, self.ae.encode(a, mask.sum(1) * self.patch) @ self.basis
-            return z, z @ self.basis
+            return self.tokens((a.float() - self.mean) / self.std)
+
+    def prepare(self, a, mask, za=None):
+        """A's part of the input: normalized frames, and the same in the change's directions; za: code(a, mask) if known"""
+        z = self.frames_of(a)
+        with torch.autocast(a.device.type, enabled=False):
+            if self.ae is None:
+                return z, z @ self.basis
+            return z, (self.code(a, mask) if za is None else za) @ self.basis
 
     def net(self, x_t, cond, t, text, text_mask, mask):
         s = (t ** 2 + (1 - t) ** 2).sqrt()[:, None, None]
@@ -456,7 +467,8 @@ class R30Editor(nn.Module):
         """neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
         2611.32549): the same noisy change must be explained better by its own instruction than by the other one,
         softplus((e+ - e-) / (tau e+)), so that the network has to read which edit is asked for"""
-        x1 = self.target(a, b, mask)
+        za = self.code(a, mask)
+        x1 = self.target(a, b, mask, za)
         x0 = torch.randn_like(x1)
         t = torch.rand(len(a), device=a.device)
         tt = t[:, None, None]
@@ -465,7 +477,7 @@ class R30Editor(nn.Module):
         goal = (x1 - x0 - (2 * tt - 1) / s2 * x_t) * s2.sqrt()  # unit variance at every t
         drop = torch.rand(len(a), device=a.device) < self.text_drop
         text, tm = self.encode_text(tok, tmask, drop)
-        cond, n, rows = self.prepare(a, mask), len(a), None
+        cond, n, rows = self.prepare(a, mask, za), len(a), None
         w = self.dir_std ** (2 * self.dir_power)
         if neg is not None:
             use = ~drop[neg[0]]
