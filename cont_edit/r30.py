@@ -509,8 +509,10 @@ class R30Editor(nn.Module):
         return err.sum() / mask.sum().clamp(min=1)
 
     @torch.no_grad()
-    def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None):
-        """-> the change (N, T, 269) in feature units"""
+    def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None, scales=None):
+        """-> the change (N, T, 269) in feature units; scales: a list of them instead, the flow's variable multiplied by each
+        of these before it is decoded (with an auto-encoder not the same as scaling the decoded change: that averages the
+        output with A frame by frame, two rhythms at once)"""
         n, cond = len(a), self.prepare(a, mask)
         x = torch.randn(n, a.shape[1] // self.patch, self.flow_dims, device=a.device, generator=generator)
         yes = torch.ones(n, dtype=torch.bool, device=a.device)
@@ -525,10 +527,14 @@ class R30Editor(nn.Module):
                 w[self.dims:] = 1.0  # no guidance on the place: it would push the route too far (checked on validation)
                 v = u + w * (v - u)
             x = x + v / steps
-        out = self.change_of(a, x[..., :self.dims], mask)
-        if self.place:  # three more columns: the place relative to A, for finish()
-            out = torch.cat([out, self.place_frames(x[..., self.dims:], mask)], -1)
-        return out * mask.repeat_interleave(self.patch, 1)[..., None]
+        full = mask.repeat_interleave(self.patch, 1)[..., None]
+        outs = []
+        for s in (1.0,) if scales is None else scales:
+            out = self.change_of(a, s * x[..., :self.dims], mask)
+            if self.place:  # three more columns: the place relative to A, for finish()
+                out = torch.cat([out, s * self.place_frames(x[..., self.dims:], mask)], -1)
+            outs.append(out * full)
+        return outs[0] if scales is None else outs
 
 
 def finish(a, change, strength=1.0, smooth=7):

@@ -31,6 +31,8 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--cfg", default="2.5")
     ap.add_argument("--strength", default="1")
+    ap.add_argument("--strength-in", choices=["motion", "latent"], default="motion",
+                    help="scale the decoded change, or the change in the auto-encoder's space before decoding")
     ap.add_argument("--steps", type=int, default=10)
     ap.add_argument("--seeds", type=int, default=1)
     ap.add_argument("--seed0", type=int, default=0, help="first seed")
@@ -81,12 +83,14 @@ def main():
                                         (src[:, None] - 1).float())
                     a = read_at(x[5].to(dev), lin + args.warp_gamma * (pos - lin), nd).cpu()
                 with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
-                    ch = sum(model.sample(a.to(dev), tok, tm, mask, args.steps, c, gen) for _ in range(args.average))
-                ch = (ch / args.average).float().cpu().numpy()
+                    scales = sts if args.strength_in == "latent" else [1.0]
+                    ch = [model.sample(a.to(dev), tok, tm, mask, args.steps, c, gen, scales) for _ in range(args.average)]
+                ch = [(sum(x) / args.average).float().cpu().numpy() for x in zip(*ch)]
                 for j, i in enumerate(idx):
                     t = int(n[j])
-                    for s in sts:
-                        np.save(os.path.join(dirs[s, k], data.ids[i] + ".npy"), finish(a[j, :t].numpy(), ch[j, :t], s, args.smooth))
+                    for q, s in enumerate(sts):
+                        d, rest = (ch[q], 1.0) if args.strength_in == "latent" else (ch[0], s)
+                        np.save(os.path.join(dirs[s, k], data.ids[i] + ".npy"), finish(a[j, :t].numpy(), d[j, :t], rest, args.smooth))
     print(f"{len(data)} edits, {len(sts)} strengths, {args.seeds} seeds -> {args.out}")
 
 
