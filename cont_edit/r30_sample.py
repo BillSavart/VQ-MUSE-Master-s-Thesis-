@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import EditPairs, R30Editor, Store, TextBank, collate, finish, read_at  # noqa: E402
+from cont_edit.r30 import DIM, EditPairs, R30Editor, Store, TextBank, collate, finish, read_at  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--average", type=int, default=1)
     ap.add_argument("--lengths", help="jsonl of {id, frames}, or a")
     ap.add_argument("--smooth", type=int, default=7)
+    ap.add_argument("--also-own-route", action="store_true", help="models with place channels: the same samples once more "
+                    "without using those channels, in <setting>_ownroute")
     ap.add_argument("--warp-gamma", type=float, default=1.0, help="timing head: 0 = A stretched uniformly, 1 = its path")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
@@ -67,6 +69,8 @@ def main():
     sts = [float(s) for s in args.strength.split(",")]
     for c in [float(x) for x in args.cfg.split(",")]:
         dirs = {(s, k): os.path.join(args.out, f"cfg{c:g}_st{s:g}", f"seed{k}") for s in sts for k in range(args.seeds)}
+        if args.also_own_route:
+            dirs.update({(s, k, "own"): os.path.join(args.out, f"cfg{c:g}_st{s:g}_ownroute", f"seed{k}") for s, k in list(dirs)})
         for d in dirs.values():
             os.makedirs(d, exist_ok=True)
         for k in range(args.seeds):
@@ -91,6 +95,8 @@ def main():
                     for q, s in enumerate(sts):
                         d, rest = (ch[q], 1.0) if args.strength_in == "latent" else (ch[0], s)
                         np.save(os.path.join(dirs[s, k], data.ids[i] + ".npy"), finish(a[j, :t].numpy(), d[j, :t], rest, args.smooth))
+                        if args.also_own_route:
+                            np.save(os.path.join(dirs[s, k, "own"], data.ids[i] + ".npy"), finish(a[j, :t].numpy(), d[j, :t, :DIM], rest, args.smooth))
     print(f"{len(data)} edits, {len(sts)} strengths, {args.seeds} seeds -> {args.out}")
 
 
