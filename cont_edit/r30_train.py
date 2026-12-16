@@ -90,6 +90,10 @@ def main():
     ap.add_argument("--warp-dir", action="append", default=[], help="<folder>=<30 fps frames per label frame>")
     ap.add_argument("--warp-weight", type=float, default=1.0)
     ap.add_argument("--own-warp", type=float, default=0.5, help="share of items whose A is read along the EMA head's own path")
+    ap.add_argument("--pair", type=float, default=0.0, help="weight of the pair loss against wrong instructions (0 = off)")
+    ap.add_argument("--pair-frac", type=float, default=1 / 3, help="at most this share of a batch gets a wrong instruction")
+    ap.add_argument("--pair-inbatch", action="store_true", help="items without another edit of the same A take another item's "
+                    "instruction; items with one are picked first")
     ap.add_argument("--steps", type=int, default=40000)
     ap.add_argument("--epoch-steps", type=int, default=0, help="steps between validations (0 = a pass over the data)")
     ap.add_argument("--max-items", type=int, default=128)
@@ -101,6 +105,7 @@ def main():
     ap.add_argument("--dir-power", type=float, default=0.5, help="loss weight of a direction: (its std)^(2 power)")
     ap.add_argument("--d-model", type=int, default=512)
     ap.add_argument("--layers", type=int, default=8)
+    ap.add_argument("--ff", type=int, default=2048)
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--keep-prob", type=float, default=0.05)
     ap.add_argument("--text-len", type=int, default=48)
@@ -119,7 +124,8 @@ def main():
 
     store = Store(args.store, args.parts.split(","))
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
-    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing)
+    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing,
+                      negatives=args.pair > 0)
     vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
@@ -152,7 +158,7 @@ def main():
     print(f"{len(bank.at)} captions encoded", flush=True)
 
     conf = dict(patch=args.patch, dims=args.dims, d_model=args.d_model, layers=args.layers, dropout=args.dropout,
-                dir_power=args.dir_power, text_dim=text_dim)
+                dir_power=args.dir_power, text_dim=text_dim, ff=args.ff)
     if args.warp_head:
         conf["warp_layers"] = args.warp_head
     model = R30Editor(**conf).to(dev)
@@ -188,23 +194,56 @@ def main():
 
     amp = dict(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
 
+    def wrong(cap, neg):
+        """(rows, tok, tmask) of at most pair_frac of the batch; None if there is no candidate"""
+        sel = [k for k, c in enumerate(neg) if c]
+        random.shuffle(sel)
+        if args.pair_inbatch:
+            rest = [k for k, c in enumerate(neg) if c is None]
+            sel += random.sample(rest, len(rest))
+        out, words = [], []
+        for k in sel[:max(1, round(args.pair_frac * len(cap)))]:
+            c = neg[k]
+            if c is None:
+                others = [x for x in cap if x != cap[k]]
+                if not others:
+                    continue
+                c = random.choice(others)
+            out.append(k)
+            words.append(c)
+        return (torch.tensor(out, device=dev), *bank(words)) if out else None
+
+    pairs = [0.0, 0]
+
     def run(net, x, own=1.0):
         """own: share of the items read along the EMA timing head's path, as at test time (the others along the match)"""
         cap, a, b, m, n = x[:5]
+        neg = None
+        if isinstance(cap[0], tuple):
+            cap, other = [c[0] for c in cap], [c[1] for c in cap]
+            neg = wrong(cap, other)
+
+        def total(a):
+            res = net.loss(a, b, *text, mask, neg=neg)
+            if neg is None:
+                return res
+            pairs[0], pairs[1] = pairs[0] + float(res[1]), pairs[1] + 1
+            return res[0] + args.pair * res[1]
         a, b = a.to(dev, non_blocking=True), b.to(dev, non_blocking=True)
         mask = (torch.arange(a.shape[1] // args.patch, device=dev)[None] < (m.to(dev) // args.patch)[:, None]).float()
+        text = bank(cap)
         if net.warp is None:
             with torch.autocast(**amp):
-                return net.loss(a, b, *bank(cap), mask)
+                return total(a)
         raw, src, true, has = (y.to(dev, non_blocking=True) for y in x[5:])
-        n, text = n.to(dev), bank(cap)
+        n = n.to(dev)
         with torch.autocast(**amp):
             wl = net.path_loss(net.path(a, src, n, *text, mask), true, has, src, n)
             with torch.no_grad():
                 mine = ema.path(a, src, n, *text, mask)
                 take = torch.rand(len(a), device=dev) < own
                 read = read_at(raw, torch.where(take[:, None], mine, true), n)
-            return net.loss(read, b, *text, mask) + args.warp_weight * wl
+            return total(read) + args.warp_weight * wl
 
     every = args.epoch_steps or len(batches)
     t0, acc, n = time.time(), 0.0, 0
@@ -237,7 +276,7 @@ def main():
                 score = float(np.mean(list(res.values())))
                 tag = " (best)" if score < best else ""
                 print(f"step {step}/{args.steps}: train {acc / n:.4f}, val " + ", ".join(f"{k} {v:.4f}" for k, v in res.items())
-                      + f"{tag}, lr {lr_at(step):.1e}, {n / (time.time() - t0):.1f} it/s", flush=True)
+                      + (f", pair {pairs[0] / pairs[1]:.4f}" if pairs[1] else "") + f"{tag}, lr {lr_at(step):.1e}, {n / (time.time() - t0):.1f} it/s", flush=True)
                 meta = dict(conf=conf, args=vars(args), step=step, val=res)
                 if score < best:
                     best = score
@@ -245,7 +284,7 @@ def main():
                 torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, **meta),
                            latest + ".tmp")
                 os.replace(latest + ".tmp", latest)
-                t0, acc, n = time.time(), 0.0, 0
+                t0, acc, n, pairs[:] = time.time(), 0.0, 0, [0.0, 0]
                 model.train()
             if step >= args.steps:
                 break

@@ -111,14 +111,26 @@ def captions_of(text_dir, i):
 class EditPairs(Dataset):
     """(caption, A at B's length, B, frames), raw feature values, padded at the end to whole patches"""
 
-    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None):
-        """timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
+    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False):
+        """negatives: the caption becomes (caption, instruction of another real edit of the same A, or None)
+        timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
         every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)"""
         self.timing = timing
         self.store, self.patch, self.keep_prob = store, patch, keep_prob
         self.ids = [i for i in ids if i in store.pairs and min(store.frames(i)) >= min_frames]
         self.text = {i: captions_of(text_dir, i) for i in self.ids}
         self.ids = [i for i in self.ids if self.text[i]]
+        self.same_a = None
+        if negatives:
+            self.same_a = {}
+            for i in self.ids:
+                self.same_a.setdefault(store.pairs[i][0], []).append(i)
+
+    def negative(self, i):
+        """a wording of another edit of i's source with another target and other words, or None"""
+        (a, b), own = self.store.pairs[i], set(self.text[i])
+        others = [j for j in self.same_a[a] if self.store.pairs[j][1] != b and own.isdisjoint(self.text[j])]
+        return random.choice(self.text[random.choice(others)]) if others else None
 
     def frames(self, k):
         return int(math.ceil(self.store.frames(self.ids[k])[1] / self.patch) * self.patch)
@@ -134,11 +146,14 @@ class EditPairs(Dataset):
         i = self.ids[k]
         a, b = self.store.pair(i)
         caption = random.choice(self.text[i])
+        neg = self.negative(i) if self.same_a is not None else None
         if self.keep_prob > 0 and random.random() < self.keep_prob:
-            caption, a = random.choice(KEEP_TEXTS), stretch(a, len(b))
+            caption, a, neg = random.choice(KEEP_TEXTS), stretch(a, len(b)), ""  # "": no negative, not even another item's
             b = a
         n = len(b)
         m = int(math.ceil(n / self.patch) * self.patch)
+        if self.same_a is not None:
+            caption = caption, neg
         item = caption, pad_to(stretch(a, n), m), pad_to(b, m), n
         if self.timing is None:
             return item
@@ -274,7 +289,10 @@ class R30Editor(nn.Module):
         s2 = (t ** 2 + (1 - t) ** 2)[:, None, None]
         return (2 * t[:, None, None] - 1) / s2 * x_t + self.net(x_t, cond, t, text, text_mask, mask).float() / s2.sqrt()
 
-    def loss(self, a, b, tok, tmask, mask, per_item=False):
+    def loss(self, a, b, tok, tmask, mask, per_item=False, neg=None, tau=0.1):
+        """neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
+        2611.32549): the same noisy change must be explained better by its own instruction than by the other one,
+        softplus((e+ - e-) / (tau e+)), so that the network has to read which edit is asked for"""
         x1 = self.to_x(b - a)
         x0 = torch.randn_like(x1)
         t = torch.rand(len(a), device=a.device)
@@ -282,10 +300,29 @@ class R30Editor(nn.Module):
         s2 = tt ** 2 + (1 - tt) ** 2
         x_t = tt * x1 + (1 - tt) * x0
         goal = (x1 - x0 - (2 * tt - 1) / s2 * x_t) * s2.sqrt()  # unit variance at every t
-        text, tm = self.encode_text(tok, tmask, torch.rand(len(a), device=a.device) < self.text_drop)
-        f = self.net(x_t, self.prepare(a), t, text, tm, mask).float()
+        drop = torch.rand(len(a), device=a.device) < self.text_drop
+        text, tm = self.encode_text(tok, tmask, drop)
+        cond, n, rows = self.prepare(a), len(a), None
         w = self.dir_std ** (2 * self.dir_power)
+        if neg is not None:
+            use = ~drop[neg[0]]
+            if bool(use.any()):
+                rows = neg[0][use]
+                nt, nm = self.encode_text(neg[1][use], neg[2][use])
+                L = max(text.shape[1], nt.shape[1])
+                fill = lambda x: nn.functional.pad(x, (0, 0, 0, L - x.shape[1]) if x.dim() == 3 else (0, L - x.shape[1]))  # noqa: E731
+                text, tm = torch.cat([fill(text), fill(nt)]), torch.cat([fill(tm), fill(nm)])
+                x_t, t, mask, goal = (torch.cat([x, x[rows]]) for x in (x_t, t, mask, goal))
+                cond = tuple(torch.cat([x, x[rows]]) for x in cond)
+        f = self.net(x_t, cond, t, text, tm, mask).float()
         err = ((f - goal) ** 2 * (w / w.mean())).mean(-1) * mask
+        if neg is not None:
+            each = err.sum(1) / mask.sum(1).clamp(min=1)
+            pair = err.sum() * 0
+            if rows is not None:
+                pos = each[rows]
+                pair = nn.functional.softplus((pos - each[n:]) / (tau * pos.detach().clamp(min=1e-8))).mean()
+            return err[:n].sum() / mask[:n].sum().clamp(min=1), pair
         if per_item:
             return err.sum(1) / mask.sum(1).clamp(min=1)
         return err.sum() / mask.sum().clamp(min=1)
