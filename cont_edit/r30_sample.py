@@ -49,8 +49,10 @@ def main():
     ck = torch.load(args.ckpt, map_location=dev)
     model = R30Editor(**ck["conf"]).to(dev).eval()
     model.load_state_dict(ck["ema"])
+    texts = ck["args"].get("test_texts") or args.texts  # a model trained on expanded instructions reads them expanded
+    print(f"instructions from {texts}", flush=True)
     data = EditPairs(Store(args.store, args.parts.split(",")), [x.strip() for x in open(args.ids) if x.strip()],
-                     args.texts, model.patch, min_frames=2)
+                     texts, model.patch, min_frames=2)
     if args.lengths == "a":
         data.length = {i: data.store.frames(i)[0] for i in data.ids}
     elif args.lengths:

@@ -115,6 +115,8 @@ def main():
     ap.add_argument("--d-model", type=int, default=512)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--ff", type=int, default=2048)
+    ap.add_argument("--test-texts", help="the model needs its instructions in this form: validation here and r30_sample.py read them "
+                    "from this folder (kept in the checkpoint)")
     ap.add_argument("--dropout", type=float, default=0.1)
     ap.add_argument("--speed-aug", type=float, default=0.0, help="A and B together up to (1 + this) times slower or faster")
     ap.add_argument("--word-drop", type=float, default=0.0, help="share of an instruction's words hidden in training")
@@ -137,7 +139,7 @@ def main():
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
     train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing,
                       negatives=args.pair > 0, speed=args.speed_aug)
-    vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch,
+    vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.test_texts or args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
         v.text = {i: t[:1] for i, t in v.text.items()}  # one fixed wording, so that the val loss is comparable
