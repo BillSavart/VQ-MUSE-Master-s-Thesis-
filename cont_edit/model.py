@@ -139,8 +139,9 @@ class Block(nn.Module):
         q, k, v = (self._split(u) for u in self.qkv(h).chunk(3, -1))
         q, k = rope(q, pos), rope(k, pos)
         # 12-12: bool, so padded steps are hidden (a float 0/1 mask would only be added to the scores)
-        a = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask.bool()[:, None, None, :],
-                                           dropout_p=self.p if self.training else 0.0)
+        # a mask (N, T, T) says for each step which steps it may read
+        see = key_mask.bool()[:, None, None, :] if key_mask.dim() == 2 else key_mask.bool()[:, None]
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=see, dropout_p=self.p if self.training else 0.0)
         x = x + g1 * self.drop(self.proj(a.transpose(1, 2).reshape(x.shape)))
         h = self.n2(x) * (1 + s2) + b2
         q = self._split(self.q2(h))

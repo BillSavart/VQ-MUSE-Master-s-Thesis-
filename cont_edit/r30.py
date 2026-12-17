@@ -294,14 +294,17 @@ class R30Editor(nn.Module):
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
-                 place=0.0, rhythm=0.0):
+                 place=0.0, rhythm=0.0, local_layers=0):
         """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
         place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
         channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say.
         rhythm > 0 (the weight of its loss): three more channels say how fast B moves relative to A (twice per token) and how
-        much further through its motion it is. They are only generated along, the output does not use them."""
+        much further through its motion it is. They are only generated along, the output does not use them.
+        local_layers: self attention of the first layers reads only the nearest 3, 5, 7, ... tokens, as in "On Inductive
+        Biases That Enable Generalization in Diffusion Transformers" (NeurIPS 2025): less learning by heart from ~10^4 items."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
+        self.local_layers = local_layers
         token = patch * DIM
         self.place, self.rhythm, self.flow_dims = place, rhythm, dims + (3 if place else 0) + (3 if rhythm else 0)
         self.in_x, self.in_a = nn.Linear(self.flow_dims, d_model), nn.Linear(token, d_model)
@@ -500,8 +503,12 @@ class R30Editor(nn.Module):
         h = self.in_x(x_t / s) + self.in_a(cond[0]) + self.in_da(cond[1])
         temb = self.t_mlp(timestep_embedding(t, h.shape[-1]))
         pos = torch.arange(h.shape[1], device=h.device)
-        for blk in self.blocks:
-            h = blk(h, temb, pos, mask, text, text_mask)
+        far = (pos[:, None] - pos[None]).abs() if self.local_layers else None
+        for i, blk in enumerate(self.blocks):
+            see = mask
+            if i < self.local_layers:  # padded steps read themselves: a row without any step would give NaN
+                see = (mask.bool()[:, None] & (far <= i + 1)) | (far == 0)
+            h = blk(h, temb, pos, see, text, text_mask)
         return self.out(self.norm(h))
 
     def velocity(self, x_t, cond, t, text, text_mask, mask):
