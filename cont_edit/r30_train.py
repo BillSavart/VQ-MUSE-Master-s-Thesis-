@@ -84,7 +84,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--init", help="start from the EMA weights and data statistics of this checkpoint (fine-tuning)")
     ap.add_argument("--described", help="json lines {clip, captions}: also train on single clips with their descriptions "
-                    "(r30.Described); 500 of them are kept for validation. Not together with --warp-head or --pair")
+                    "(r30.Described); 500 of them are kept for validation")
     ap.add_argument("--other-a", type=float, default=0.3, help="share of these draws whose A is some other clip")
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
@@ -142,13 +142,13 @@ def main():
     for v in vals.values():
         v.text = {i: t[:1] for i, t in v.text.items()}  # one fixed wording, so that the val loss is comparable
     if args.described:
-        if args.warp_head or args.pair:
-            raise SystemExit("--described works without --warp-head and --pair only")
         with open(args.described, encoding="utf-8") as f:
             rows = [json.loads(x) for x in f]
         random.Random(1).shuffle(rows)
-        more = Described(store, rows[500:], args.patch, args.other_a)
-        vals["described"] = Described(store, rows[:500], args.patch, captions=1, rest=more.rest)
+        more = Described(store, rows[500:], args.patch, args.other_a, timing=bool(args.warp_head),
+                         negatives=args.pair > 0)
+        vals["described"] = Described(store, rows[:500], args.patch, captions=1, rest=more.rest,
+                                      timing=bool(args.warp_head))
         train = Both([train, more])
     rep = np.ones(len(train), int)
     for r in args.repeat:

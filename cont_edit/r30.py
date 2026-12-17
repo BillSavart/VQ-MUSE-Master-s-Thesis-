@@ -208,11 +208,13 @@ class EditPairs(Dataset):
 class Described(Dataset):
     """single clips with descriptions, as "edits" of no motion at all (A = one fixed frame, the mean) or, for a share
     other_a of the draws, of some other clip of about the same length: teaches the network what words look like as motion.
-    Same items as EditPairs without timing."""
+    Same items as EditPairs; with timing: A also on its own timeline, read uniformly, and no timing label."""
 
-    def __init__(self, store, rows, patch=4, other_a=0.0, frames=(30, 600), captions=4, seed=0, rest=None):
+    def __init__(self, store, rows, patch=4, other_a=0.0, frames=(30, 600), captions=4, seed=0, rest=None, timing=False,
+                 negatives=False):
         """rows: {clip, captions}; captions: at most this many per clip (their text features stay in memory)"""
-        self.store, self.patch, self.other_a, r = store, patch, other_a, random.Random(seed)
+        self.store, self.patch, self.other_a, self.timing, r = store, patch, other_a, timing, random.Random(seed)
+        self.negatives = negatives  # the caption becomes (caption, None): no wrong instruction of its own
         rows = [x for x in rows if x["clip"] in store.at and frames[0] <= store.at[x["clip"]][2] <= frames[1]]
         rows.sort(key=lambda x: store.at[x["clip"]][2])
         self.ids = [x["clip"] for x in rows]
@@ -235,11 +237,16 @@ class Described(Dataset):
         b = self.store.get(self.ids[k])
         n = len(b)
         m = int(math.ceil(n / self.patch) * self.patch)
-        a = np.repeat(self.rest[None], m, 0)
+        raw = np.repeat(self.rest[None], n, 0)
         if random.random() < self.other_a:
             j = min(max(k + random.randint(-500, 500), 0), len(self.ids) - 1)
-            a = pad_to(stretch(self.store.get(self.ids[j]), n), m)
-        return random.choice(self.text[self.ids[k]]), a, pad_to(b, m), n
+            raw = self.store.get(self.ids[j])
+        caption = random.choice(self.text[self.ids[k]])
+        item = (caption, None) if self.negatives else caption, pad_to(stretch(raw, n), m), pad_to(b, m), n
+        if not self.timing:
+            return item
+        pos = np.linspace(0, len(raw) - 1, n)
+        return (*item, raw, np.concatenate([pos, np.full(m - n, pos[-1])]).astype(np.float32), 0.0)
 
 
 class Both(Dataset):
