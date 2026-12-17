@@ -139,11 +139,12 @@ def captions_of(text_dir, i):
 class EditPairs(Dataset):
     """(caption, A at B's length, B, frames), raw feature values, padded at the end to whole patches"""
 
-    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False):
+    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False, speed=0.0):
         """negatives: the caption becomes (caption, instruction of another real edit of the same A, or None)
         timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
-        every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)"""
-        self.timing = timing
+        every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)
+        speed: > 0: A and B together up to (1 + speed) times slower or faster, drawn anew each time; the edit stays the same"""
+        self.timing, self.speed = timing, speed
         self.store, self.patch, self.keep_prob = store, patch, keep_prob
         self.ids = [i for i in ids if i in store.pairs and min(store.frames(i)) >= min_frames]
         self.text = {i: captions_of(text_dir, i) for i in self.ids}
@@ -175,6 +176,10 @@ class EditPairs(Dataset):
     def __getitem__(self, k):
         i = self.ids[k]
         a, b = self.store.pair(i)
+        own = len(a)  # the timing labels count A's frames at its own speed
+        if self.speed > 0:
+            s = math.exp(random.uniform(-1, 1) * math.log(1 + self.speed))
+            a, b = (stretch(x, max(2, round(len(x) * s))) for x in (a, b))
         if i in self.length:
             b = np.zeros((self.length[i], DIM), np.float32)
         caption = random.choice(self.text[i])
@@ -193,7 +198,7 @@ class EditPairs(Dataset):
         for folder, scale in self.timing if not has else ():
             f = Path(folder) / f"{i}.npy"
             if f.exists():
-                w = np.load(f) * scale
+                w = np.load(f) * scale * ((len(a) - 1) / max(own - 1, 1))
                 pos = np.interp(np.linspace(0, 1, n), np.linspace(0, 1, len(w)), w).clip(0, len(a) - 1)
                 pos, has = np.maximum.accumulate(pos), 1.0
                 break
@@ -278,6 +283,7 @@ def collate(items):
 
 class R30Editor(nn.Module):
     velocity_loss = False  # training only, set by r30_train.py on the trained copy: validation losses stay comparable
+    word_drop = 0.0  # the same: share of an instruction's words that are hidden
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
@@ -509,6 +515,9 @@ class R30Editor(nn.Module):
         x_t = tt * x1 + (1 - tt) * x0
         goal = (x1 - x0 - (2 * tt - 1) / s2 * x_t) * s2.sqrt()  # unit variance at every t
         drop = torch.rand(len(a), device=a.device) < self.text_drop
+        if self.word_drop > 0:  # training: hide some of the words; an instruction always keeps at least one
+            left = tmask.bool() & (torch.rand(tmask.shape, device=tmask.device) >= self.word_drop)
+            tmask = torch.where(left.any(1, keepdim=True), left, tmask.bool())
         text, tm = self.encode_text(tok, tmask, drop)
         cond, n, rows = self.prepare(a, mask, za), len(a), None
         w = self.dir_std ** (2 * self.dir_power)

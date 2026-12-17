@@ -116,6 +116,8 @@ def main():
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--ff", type=int, default=2048)
     ap.add_argument("--dropout", type=float, default=0.1)
+    ap.add_argument("--speed-aug", type=float, default=0.0, help="A and B together up to (1 + this) times slower or faster")
+    ap.add_argument("--word-drop", type=float, default=0.0, help="share of an instruction's words hidden in training")
     ap.add_argument("--keep-prob", type=float, default=0.05)
     ap.add_argument("--text-len", type=int, default=48)
     ap.add_argument("--text-model", default="google/flan-t5-large")
@@ -134,7 +136,7 @@ def main():
     store = Store(args.store, args.parts.split(","))
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
     train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing,
-                      negatives=args.pair > 0)
+                      negatives=args.pair > 0, speed=args.speed_aug)
     vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
@@ -217,7 +219,7 @@ def main():
             kept = model.fit(few)
             print(f"{args.dims} directions keep {100 * kept:.2f} % of the change's energy", flush=True)
         ema = copy.deepcopy(model)
-    model.velocity_loss = args.velocity_loss
+    model.velocity_loss, model.word_drop = args.velocity_loss, args.word_drop
     ema.requires_grad_(False)
     print(f"parameters {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M", flush=True)
 
