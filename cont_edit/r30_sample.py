@@ -27,6 +27,7 @@ def main():
     ap.add_argument("--store", required=True)
     ap.add_argument("--parts", default="bones,motionfix")
     ap.add_argument("--texts", required=True)
+    ap.add_argument("--own-texts", action="store_true", help="read --texts even if the model was trained with --test-texts")
     ap.add_argument("--ids", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--cfg", default="2.5")
@@ -49,7 +50,7 @@ def main():
     ck = torch.load(args.ckpt, map_location=dev)
     model = R30Editor(**ck["conf"]).to(dev).eval()
     model.load_state_dict(ck["ema"])
-    texts = ck["args"].get("test_texts") or args.texts  # a model trained on expanded instructions reads them expanded
+    texts = (not args.own_texts and ck["args"].get("test_texts")) or args.texts  # a model trained on expanded instructions reads them expanded
     print(f"instructions from {texts}", flush=True)
     data = EditPairs(Store(args.store, args.parts.split(",")), [x.strip() for x in open(args.ids) if x.strip()],
                      texts, model.patch, min_frames=2)
