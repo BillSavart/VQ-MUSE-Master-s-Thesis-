@@ -132,7 +132,10 @@ def pad_to(x, n):
 
 
 def captions_of(text_dir, i):
-    with open(Path(text_dir) / f"{i}.txt", encoding="utf-8") as f:
+    """text_dir: a folder, or a list of folders of which the first that has the item is read"""
+    dirs = text_dir if isinstance(text_dir, (list, tuple)) else [text_dir]
+    path = next((p for p in (Path(d) / f"{i}.txt" for d in dirs[:-1]) if p.exists()), Path(dirs[-1]) / f"{i}.txt")
+    with open(path, encoding="utf-8") as f:
         return [c for c in (line.split("#")[0].strip() for line in f) if c]
 
 

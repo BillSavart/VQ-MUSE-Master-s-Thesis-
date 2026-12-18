@@ -79,6 +79,7 @@ def main():
     ap.add_argument("--store", required=True)
     ap.add_argument("--parts", default="bones,motionfix")
     ap.add_argument("--texts", required=True)
+    ap.add_argument("--more-texts", help="folder with the instructions of training ids that --texts does not have")
     ap.add_argument("--train", required=True)
     ap.add_argument("--val", action="append", required=True)
     ap.add_argument("--out", required=True)
@@ -138,7 +139,7 @@ def main():
 
     store = Store(args.store, args.parts.split(","))
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
-    train = EditPairs(store, read_ids(args.train), args.texts, args.patch, args.keep_prob, timing=timing,
+    train = EditPairs(store, read_ids(args.train), [args.texts, args.more_texts] if args.more_texts else args.texts, args.patch, args.keep_prob, timing=timing,
                       negatives=args.pair > 0, speed=args.speed_aug)
     vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.test_texts or args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
