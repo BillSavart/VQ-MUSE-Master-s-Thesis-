@@ -4,7 +4,7 @@
     python cont_edit/r30_join_sample.py --ckpt <last.tar> --store <dir> --texts <dir> --ids <file> --out <dir> --count 600
 Writes <out>/rot30/<h1|h2>/<condition>/seed<k>/<id of the recorded edit>.npy, the halves cut at the target's seam, to be
 scored against the recorded targets like any other output; <out>/h1.txt and h2.txt, the ids; <out>/change.jsonl, distances per
-half (mean joint distance relative to the root, cm): output - A (to_a), output - this condition's target (to_goal, for a half
+half ("alone_window": the alone output inside the window of a short joined edit) (mean joint distance relative to the root, cm): output - A (to_a), output - this condition's target (to_goal, for a half
 that must stay: the recorded A itself), A read uniformly - that target (a_to_goal), recorded A - recorded B (a_to_b).
 Models with a timing head read A along its path, as in r30_sample.py.
 """
@@ -21,7 +21,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from cont_edit.r30 import GROUPS, R30Editor, Store, TextBank, captions_of, collate, finish, pad_to, read_at, stretch  # noqa: E402
-from cont_edit.r30_join import KINDS, build, choose, sentence  # noqa: E402
+from cont_edit.r30_join import KINDS, build, choose, measured, sentence  # noqa: E402
 
 
 def far(x, y):
@@ -99,13 +99,12 @@ def main():
             for j, k in enumerate(idx):
                 name, r, _, raw_a, goal, cut = items[k]
                 even, g = stretch(raw_a, len(goal)), finish(a[j, :len(goal)], ch[j, :len(goal)], args.strength, 7)
-                halves = (("first", slice(0, cut)), ("second", slice(cut, len(g)))) if cut else ((name[6:], slice(0, len(g))),)
-                for w, part in halves:
-                    h, cond = "h1" if w == "first" else "h2", "alone" if cut is None else name
+                for w, cond, part, *rec in measured(store, r, name, cut, len(g)):
+                    h = "h1" if w == "first" else "h2"
                     d = os.path.join(args.out, "rot30", h, cond, f"seed{s}")
                     os.makedirs(d, exist_ok=True)
                     np.save(os.path.join(d, r[w] + ".npy"), g[part])
-                    ra, rb = (stretch(v, len(g[part])) for v in store.pair(r[w]))
+                    ra, rb = (stretch(v, len(g[part])) for v in rec)
                     made.append(dict(row=r["id"], id=r[w], half=h, condition=cond, seed=s, to_a=far(g[part], even[part]), a_to_b=far(ra, rb),
                                      to_goal=far(g[part], goal[part]), a_to_goal=far(even[part], goal[part])))
     with open(os.path.join(args.out, "change.jsonl"), "w") as f:

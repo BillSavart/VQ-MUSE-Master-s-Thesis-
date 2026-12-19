@@ -109,9 +109,67 @@ def choose(store, ids, count, seed=0, max_gap=4.0, max_frames=600, min_frames=30
     return out
 
 
+CUT = 60  # frames of one edit in a short joined edit (2 s)
+
+
+def choose_short(store, ids, seed=0, max_gap=8.0, step=5, uneven=0.1):
+    """Joined edits of CUT + CUT frames, as long as one MotionFix clip: published editors place the target after the longest A of the
+    batch, so they cannot read more frames than in their training. Of each edit only a window in which the change is at least the edit's
+    own mean change; the poses meet at the seam in A, in the target and in both mixtures (max_gap, cm). No edit is used twice.
+    -> rows {id, kind, first, second, cut: {first, second: start of the window in B's frames}}"""
+    rng, wins = np.random.default_rng(seed), {}
+    for i in ids:
+        a, b = store.pair(i)
+        n = len(b)
+        if n < CUT or abs(len(a) - n) > uneven * n:
+            continue
+        p, q = (np.concatenate([v[:, GROUPS["root_y"]], v[:, GROUPS["pos"]]], 1) for v in (stretch(a, n), b))
+        d = np.linalg.norm((p - q)[:, 1:].reshape(n, 21, 3), axis=-1).mean(-1)
+        s = np.array([x for x in range(0, n - CUT + 1, step) if d[x:x + CUT].mean() >= d.mean()], int)
+        if len(s):
+            wins[i] = s, p[s], q[s], p[s + CUT - 1], q[s + CUT - 1]
+    free, out = list(wins), []
+    for k in rng.permutation(len(free)):
+        i = free[k]
+        if i not in wins:
+            continue
+        s, _, _, pe, qe = wins.pop(i)
+        mine, found = set(store.pairs[i]), []
+        for j, (t, ps, qs, _, _) in wins.items():
+            if mine.isdisjoint(store.pairs[j]):
+                worst = np.max([gap(x[:, None], y[None]) for x in (pe, qe) for y in (ps, qs)], 0)
+                found += [(j, int(s[u]), int(t[v])) for u, v in np.argwhere(worst < max_gap)]
+        if found:
+            j, u, v = found[int(rng.integers(len(found)))]
+            del wins[j]
+            out.append(dict(id=f"C{seed}_{len(out):06d}", kind="both", first=i, second=j, cut=dict(first=u, second=v)))
+    return out
+
+
+def part(store, row, w):
+    """recorded A and B of one half; with row["cut"] only its window, A read at B's length first"""
+    a, b = store.pair(row[w])
+    if "cut" not in row:
+        return a, b
+    s = row["cut"][w]
+    return stretch(a, len(b))[s:s + CUT], b[s:s + CUT]
+
+
+def measured(store, row, name, cut, n):
+    """what is measured of an output of n frames -> [(half, condition, frames, A, B of the recorded edit)]; cut None: one edit alone"""
+    if cut is not None:
+        return [(w, name, s, *part(store, row, w)) for w, s in (("first", slice(0, cut)), ("second", slice(cut, n)))]
+    w = name[6:]
+    whole = [(w, "alone", slice(0, n), *store.pair(row[w]))]
+    if "cut" not in row:
+        return whole
+    s = row["cut"][w]
+    return whole + [(w, "alone_window", slice(s, s + CUT), *part(store, row, w))]
+
+
 def build(store, row):
     """-> A (Ta, 269) on its own timeline, target (T, 269), the target's seam"""
-    (a1, b1), (a2, b2) = store.pair(row["first"]), store.pair(row["second"])
+    (a1, b1), (a2, b2) = part(store, row, "first"), part(store, row, "second")
     t1, t2 = (b1 if row["kind"] != "second" else a1), (b2 if row["kind"] != "first" else a2)
     return seam(a1, a2), seam(t1, t2), len(t1)
 
