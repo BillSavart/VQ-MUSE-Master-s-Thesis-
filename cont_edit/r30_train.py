@@ -25,6 +25,7 @@ sys.path.insert(0, REPO)
 
 from cont_edit.r30 import Both, Described, EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
 from cont_edit.r30_join import Joined, choose  # noqa: E402
+from cont_edit.r30_words import Wide  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -90,6 +91,7 @@ def main():
     ap.add_argument("--other-a", type=float, default=0.3, help="share of these draws whose A is some other clip")
     ap.add_argument("--joined", type=int, default=0, help="this many edits with two steps in time, each made of two training edits "
                     "(r30_join.py); one in six from MotionFix if --train has it. Needs a longer --text-len")
+    ap.add_argument("--joined-wide", action="store_true", help="their instructions in several hundred wordings (r30_words.py), not in four or five")
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
     ap.add_argument("--ae-plain", action="store_true", help="the output is the decoded motion, not A + a difference of two")
@@ -171,7 +173,7 @@ def main():
             rows += got
             print(f"joined edits from {part}: {len(got)}", flush=True)
         train = Both([*(train.parts if isinstance(train, Both) else [train]), Joined(store, rows, pairs_of["train"].text, args.patch, timing=timing,
-                                                                                                  negatives=args.pair > 0)])
+                                                                                                  negatives=args.pair > 0, say=Wide() if args.joined_wide else None)])
         some = choose(store, pairs_of["val"].ids, 300, seed=5, uneven=0.3)
         if some:
             vals["joined"] = Joined(store, some, pairs_of["val"].text, args.patch, wordings=False, timing=None if timing is None else [])

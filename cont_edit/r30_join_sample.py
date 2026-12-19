@@ -7,6 +7,8 @@ scored against the recorded targets like any other output; <out>/h1.txt and h2.t
 half ("alone_window": the alone output inside the window of a short joined edit) (mean joint distance relative to the root, cm): output - A (to_a), output - this condition's target (to_goal, for a half
 that must stay: the recorded A itself), A read uniformly - that target (a_to_goal), recorded A - recorded B (a_to_b).
 Models with a timing head read A along its path, as in r30_sample.py.
+--held: "first only" and "second only" in each of the five wordings of r30_words.HELD_OUT (conditions first_new, first_new1, ...
+first_new4; first_new is the same as without --held) and the halves alone.
 """
 import argparse
 import json
@@ -21,7 +23,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from cont_edit.r30 import GROUPS, R30Editor, Store, TextBank, captions_of, collate, finish, pad_to, read_at, stretch  # noqa: E402
-from cont_edit.r30_join import KINDS, build, choose, measured, sentence  # noqa: E402
+from cont_edit.r30_join import KINDS, NEW_WORDS, build, choose, measured, sentence  # noqa: E402
+from cont_edit.r30_words import HELD_OUT, fill  # noqa: E402
 
 
 def far(x, y):
@@ -36,6 +39,7 @@ def main():
     ap.add_argument("--parts", default="bones")
     ap.add_argument("--count", type=int, default=600)
     ap.add_argument("--rows", help="json lines {id, first, second}: these joined edits instead of drawing --count of them")
+    ap.add_argument("--held", action="store_true")
     ap.add_argument("--choice-seed", type=int, default=11, help="which edits are joined: the same for every model")
     ap.add_argument("--cfg", type=float, default=2.5)
     ap.add_argument("--strength", type=float, default=0.7)
@@ -62,8 +66,12 @@ def main():
     items = []  # condition, row, caption, A on its own timeline, target, seam (None: one half alone)
     for r in rows:
         x, y = (captions_of(args.texts, r[w])[0] for w in ("first", "second"))
-        for kind in KINDS:
+        for kind in KINDS[1:] if args.held else KINDS:
             a, b, cut = build(store, dict(r, kind=kind))
+            if args.held:
+                assert HELD_OUT[kind][0] == NEW_WORDS[kind]
+                items += [(f"{kind}_new{q or ''}", r, fill(t, x, y), a, b, cut) for q, t in enumerate(HELD_OUT[kind])]
+                continue
             for name, k in ((kind, 0), (kind + "_new", None)):
                 items.append((name, r, sentence(kind, x, y, k), a, b, cut))
         for w, c in (("first", x), ("second", y)):

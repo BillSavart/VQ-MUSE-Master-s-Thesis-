@@ -188,9 +188,10 @@ class Joined:
     """joined edits with the same items as r30.EditPairs. Timing labels: each half's own match, one
     after the other; a half that stays is read at its own speed, which is exact."""
 
-    def __init__(self, store, rows, texts, patch=4, wordings=True, timing=None, negatives=False):
+    def __init__(self, store, rows, texts, patch=4, wordings=True, timing=None, negatives=False, say=None):
         """texts: id -> list of sentences of the recorded edits; one fixed sentence per item, so that all of them can be
         encoded beforehand. wordings False: always the first wording of the kind and the first sentences (validation)
+        say: (kind, x, y, number of the item) -> instruction, in place of the wordings above (r30_words.Wide)
         negatives: the caption becomes (caption, None), no wrong instruction of its own, as in r30.Described"""
         self.negatives = negatives
         self.store, self.patch, self.rows, self.timing = store, patch, rows, timing
@@ -199,7 +200,8 @@ class Joined:
         for q, r in enumerate(rows):
             rng = np.random.default_rng(q)
             x, y = (texts[r[w]][int(rng.integers(len(texts[r[w]]))) if wordings else 0] for w in ("first", "second"))
-            self.text[r["id"]] = sentence(r["kind"], x, y, int(rng.integers(60)) if wordings else 0)
+            k = int(rng.integers(60)) if wordings else 0
+            self.text[r["id"]] = say(r["kind"], x, y, q) if say and wordings else sentence(r["kind"], x, y, k)
         f = [(store.frames(r["first"]), store.frames(r["second"])) for r in rows]
         self.n = [x[r["kind"] != "second"] + y[r["kind"] != "first"] for r, (x, y) in zip(rows, f)]
 
