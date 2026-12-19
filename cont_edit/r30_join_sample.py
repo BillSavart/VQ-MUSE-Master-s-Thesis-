@@ -35,6 +35,7 @@ def main():
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--parts", default="bones")
     ap.add_argument("--count", type=int, default=600)
+    ap.add_argument("--rows", help="json lines {id, first, second}: these joined edits instead of drawing --count of them")
     ap.add_argument("--choice-seed", type=int, default=11, help="which edits are joined: the same for every model")
     ap.add_argument("--cfg", type=float, default=2.5)
     ap.add_argument("--strength", type=float, default=0.7)
@@ -47,7 +48,11 @@ def main():
     dev = torch.device(args.device)
     store = Store(args.store, args.parts.split(","))
     ids = [x.strip() for x in open(args.ids) if x.strip()]
-    rows = choose(store, [i for i in ids if i in store.pairs], args.count, seed=args.choice_seed, every=True)
+    if args.rows:
+        with open(args.rows) as f:
+            rows = [json.loads(x) for x in f]
+    else:
+        rows = choose(store, [i for i in ids if i in store.pairs], args.count, seed=args.choice_seed, every=True)
     print(f"{len(rows)} joined edits", flush=True)
     os.makedirs(args.out, exist_ok=True)
     for h, w in (("h1", "first"), ("h2", "second")):

@@ -127,12 +127,14 @@ def label(folders, i, frames_a, n):
 
 
 class Joined:
-    """joined edits with the same items as r30.EditPairs (without negatives). Timing labels: each half's own match, one
+    """joined edits with the same items as r30.EditPairs. Timing labels: each half's own match, one
     after the other; a half that stays is read at its own speed, which is exact."""
 
-    def __init__(self, store, rows, texts, patch=4, wordings=True, timing=None):
+    def __init__(self, store, rows, texts, patch=4, wordings=True, timing=None, negatives=False):
         """texts: id -> list of sentences of the recorded edits; one fixed sentence per item, so that all of them can be
-        encoded beforehand. wordings False: always the first wording of the kind and the first sentences (validation)"""
+        encoded beforehand. wordings False: always the first wording of the kind and the first sentences (validation)
+        negatives: the caption becomes (caption, None), no wrong instruction of its own, as in r30.Described"""
+        self.negatives = negatives
         self.store, self.patch, self.rows, self.timing = store, patch, rows, timing
         self.ids = [r["id"] for r in rows]
         self.text = {}
@@ -156,7 +158,8 @@ class Joined:
         r = self.rows[k]
         a, b, cut = build(self.store, r)
         n, m = len(b), self.frames(k)
-        item = self.text[self.ids[k]], pad_to(stretch(a, n), m), pad_to(b, m), n
+        caption = self.text[self.ids[k]]
+        item = (caption, None) if self.negatives else caption, pad_to(stretch(a, n), m), pad_to(b, m), n
         if self.timing is None:
             return item
         pos, has, at = np.linspace(0, len(a) - 1, n), 0.0, 0

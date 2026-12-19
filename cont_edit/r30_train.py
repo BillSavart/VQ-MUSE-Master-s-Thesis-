@@ -158,8 +158,6 @@ def main():
                                       timing=bool(args.warp_head))
         train = Both([train, more])
     if args.joined:
-        if args.pair:
-            raise SystemExit("--joined has no wrong instructions")
         pairs_of = {"train": train.parts[0] if isinstance(train, Both) else train, "val": vals[args.val[-1].split("=")[0]]}
         rows, r0 = [], random.Random(2)
         by = {}
@@ -170,7 +168,8 @@ def main():
             got = choose(store, some, round(args.joined * share), seed=3 + (part == "motionfix"), uneven=0.3)
             rows += got
             print(f"joined edits from {part}: {len(got)}", flush=True)
-        train = Both([*(train.parts if isinstance(train, Both) else [train]), Joined(store, rows, pairs_of["train"].text, args.patch, timing=timing)])
+        train = Both([*(train.parts if isinstance(train, Both) else [train]), Joined(store, rows, pairs_of["train"].text, args.patch, timing=timing,
+                                                                                                  negatives=args.pair > 0)])
         some = choose(store, pairs_of["val"].ids, 300, seed=5, uneven=0.3)
         if some:
             vals["joined"] = Joined(store, some, pairs_of["val"].text, args.patch, wordings=False, timing=None if timing is None else [])
