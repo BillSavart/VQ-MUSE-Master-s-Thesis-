@@ -24,6 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from cont_edit.r30 import Both, Described, EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
+from cont_edit.r30_join import Joined, choose  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -87,6 +88,8 @@ def main():
     ap.add_argument("--described", help="json lines {clip, captions}: also train on single clips with their descriptions "
                     "(r30.Described); 500 of them are kept for validation")
     ap.add_argument("--other-a", type=float, default=0.3, help="share of these draws whose A is some other clip")
+    ap.add_argument("--joined", type=int, default=0, help="this many edits with two steps in time, each made of two training edits "
+                    "(r30_join.py); one in six from MotionFix if --train has it. Needs a longer --text-len")
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
     ap.add_argument("--ae-plain", action="store_true", help="the output is the decoded motion, not A + a difference of two")
@@ -154,6 +157,23 @@ def main():
         vals["described"] = Described(store, rows[:500], args.patch, captions=1, rest=more.rest,
                                       timing=bool(args.warp_head))
         train = Both([train, more])
+    if args.joined:
+        if args.pair:
+            raise SystemExit("--joined has no wrong instructions")
+        pairs_of = {"train": train.parts[0] if isinstance(train, Both) else train, "val": vals[args.val[-1].split("=")[0]]}
+        rows, r0 = [], random.Random(2)
+        by = {}
+        for i in pairs_of["train"].ids:
+            by.setdefault(store.at[store.pairs[i][0]][0], []).append(i)
+        for part, share in (("bones", 5 / 6), ("motionfix", 1 / 6)) if len(by) == 2 else ((next(iter(by)), 1.0),):
+            some = r0.sample(by[part], min(40000, len(by[part])))  # only their first and last poses are read
+            got = choose(store, some, round(args.joined * share), seed=3 + (part == "motionfix"), uneven=0.3)
+            rows += got
+            print(f"joined edits from {part}: {len(got)}", flush=True)
+        train = Both([*(train.parts if isinstance(train, Both) else [train]), Joined(store, rows, pairs_of["train"].text, args.patch, timing=timing)])
+        some = choose(store, pairs_of["val"].ids, 300, seed=5, uneven=0.3)
+        if some:
+            vals["joined"] = Joined(store, some, pairs_of["val"].text, args.patch, wordings=False, timing=None if timing is None else [])
     rep = np.ones(len(train), int)
     for r in args.repeat:
         head, n = r.split("=")
