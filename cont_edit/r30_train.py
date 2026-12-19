@@ -133,6 +133,8 @@ def main():
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--jump", type=float, default=1.25, help="the training broke if the training or validation loss is this many times that of the "
+                    "check before: back to that check, at most twice, then stop without last.tar (no effect on a training that never jumps)")
     args = ap.parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -218,6 +220,7 @@ def main():
         model.ae.load_state_dict(ae["ema"])
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step, best, latest = 0, float("inf"), os.path.join(args.out, "latest.tar")
+    before, rolled = (float("inf"), float("inf")), 0  # training and validation loss at the last good check; times gone back
     if os.path.exists(latest):
         ck = torch.load(latest, map_location=dev)
         model.load_state_dict(ck["model"])
@@ -225,6 +228,7 @@ def main():
         ema = copy.deepcopy(model)
         ema.load_state_dict(ck["ema"])
         step, best = ck["step"], ck["best"]
+        before, rolled = ck.get("before", before), ck.get("rolled", 0)
         print(f"resumed at step {step}", flush=True)
     else:
         if args.init:
@@ -307,7 +311,7 @@ def main():
             return total(read) + args.warp_weight * wl
 
     every = args.epoch_steps or len(batches)
-    t0, acc, n = time.time(), 0.0, 0
+    t0, acc, n, steep = time.time(), 0.0, 0, 0.0
     model.train()
     while step < args.steps:
         for x in loader:
@@ -316,12 +320,12 @@ def main():
             loss = run(model, x, args.own_warp)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             with torch.no_grad():
                 for p, q in zip(ema.parameters(), model.parameters()):
                     p.lerp_(q, 1 - args.ema)
-            step, acc, n = step + 1, acc + float(loss), n + 1
+            step, acc, n, steep = step + 1, acc + float(loss), n + 1, max(steep, float(norm))
             if step % every == 0 or step >= args.steps:
                 state = torch.get_rng_state(), torch.cuda.get_rng_state_all() if dev.type == "cuda" else None
                 ema.eval()
@@ -338,18 +342,40 @@ def main():
                 tag = " (best)" if score < best else ""
                 print(f"step {step}/{args.steps}: train {acc / n:.4f}, val " + ", ".join(f"{k} {v:.4f}" for k, v in res.items())
                       + (f", pair {pairs[0] / pairs[1]:.4f}" if pairs[1] else "") + f"{tag}, lr {lr_at(step):.1e}, {n / (time.time() - t0):.1f} it/s", flush=True)
-                meta = dict(conf=conf, args=vars(args), step=step, val=res)
+                if not (acc / n < args.jump * before[0] and score < args.jump * before[1]):  # also true for nan
+                    # 12-19: r30u_s1 went from 0.36 to 1.20 in its last 6,000 steps and was saved as if nothing had happened
+                    print(f"broken at step {step}: training loss {before[0]:.4f} -> {acc / n:.4f}, val {before[1]:.4f} -> {score:.4f}, "
+                          f"largest gradient {steep:.3g}", flush=True)
+                    rolled += 1
+                    if rolled > 2 or not os.path.exists(latest):
+                        raise SystemExit("training broke and was stopped; no last.tar")
+                    ck = torch.load(latest, map_location=dev)
+                    model.load_state_dict(ck["model"])
+                    opt.load_state_dict(ck["optim"])
+                    ema.load_state_dict(ck["ema"])
+                    step = ck["step"]
+                    ck["rolled"] = rolled  # counted also after a restart
+                    torch.save(ck, latest + ".tmp")
+                    os.replace(latest + ".tmp", latest)
+                    del ck
+                    torch.manual_seed(args.seed + 1000 * rolled)  # not the same noise again
+                    print(f"back to step {step} ({rolled} of 2)", flush=True)
+                    t0, acc, n, steep, pairs[:] = time.time(), 0.0, 0, 0.0, [0.0, 0]
+                    model.train()
+                    continue
+                before = (acc / n, score)
+                meta = dict(conf=conf, args=vars(args), step=step, val=res, rolled=rolled)
                 if score < best:
                     best = score
                     torch.save(dict(ema=ema.state_dict(), **meta), os.path.join(args.out, "best.tar"))
-                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, **meta),
+                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, before=before, **meta),
                            latest + ".tmp")
                 os.replace(latest + ".tmp", latest)
-                t0, acc, n, pairs[:] = time.time(), 0.0, 0, [0.0, 0]
+                t0, acc, n, steep, pairs[:] = time.time(), 0.0, 0, 0.0, [0.0, 0]
                 model.train()
             if step >= args.steps:
                 break
-    torch.save(dict(ema=ema.state_dict(), conf=conf, args=vars(args), step=step), os.path.join(args.out, "last.tar"))
+    torch.save(dict(ema=ema.state_dict(), conf=conf, args=vars(args), step=step, rolled=rolled), os.path.join(args.out, "last.tar"))
     if args.clean:
         os.remove(latest)
     print("training done", flush=True)
