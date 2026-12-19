@@ -257,6 +257,17 @@ def main():
             return args.lr * (s + 1) / args.warmup
         return args.lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, (s - args.warmup) / max(1, args.steps - args.warmup)))))
 
+    def hold():
+        """The time-step embedding stays as it is from here on. 12-19: when a training broke, it was this part and the first block's scales made
+        from it driving each other up along one direction. From its last good check it broke in four runs of four, and also with half the learning
+        rate, with this part in full precision and without the steepest steps."""
+        for k, p in model.named_parameters():
+            if k.startswith("t_mlp."):
+                p.requires_grad_(False)
+                p.grad = None
+    if rolled:
+        hold()
+
     amp = dict(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda")
 
     def wrong(cap, neg):
@@ -359,6 +370,7 @@ def main():
                     os.replace(latest + ".tmp", latest)
                     del ck
                     torch.manual_seed(args.seed + 1000 * rolled)  # not the same noise again
+                    hold()
                     print(f"back to step {step} ({rolled} of 2)", flush=True)
                     t0, acc, n, steep, pairs[:] = time.time(), 0.0, 0, 0.0, [0.0, 0]
                     model.train()
