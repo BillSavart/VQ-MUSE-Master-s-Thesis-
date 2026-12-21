@@ -43,6 +43,9 @@ def main():
     ap.add_argument("--also-own-route", action="store_true", help="models with place channels: the same samples once more "
                     "without using those channels, in <setting>_ownroute")
     ap.add_argument("--warp-gamma", type=float, default=1.0, help="timing head: 0 = A stretched uniformly, 1 = its path")
+    ap.add_argument("--oracle-warp", action="append", default=[], metavar="DIR=SCALE",
+                    help="12-21 diagnostic, never for a reported edit: read A along these DTW paths of A and B (warp_labels.py, "
+                    "as in training) instead of the timing head's, i.e. a perfect timing head; items without a path keep the head's")
     ap.add_argument("--batch", type=int, default=64)
     ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
@@ -62,6 +65,8 @@ def main():
         data.length = {i: rows[i] for i in data.ids}  # an edit without a length is an error
     if model.warp is not None:
         data.timing = []  # also gives A on its own timeline
+        if args.oracle_warp:
+            data.timing = [(d, float(sc)) for d, sc in (x.rsplit("=", 1) for x in args.oracle_warp)]
     data.text = {i: v[:1] for i, v in data.text.items()}  # the benchmark's own wording: the first line
     order = sorted(range(len(data)), key=data.frames)
     chunks = [order[s:s + args.batch] for s in range(0, len(order), args.batch)]
@@ -86,6 +91,8 @@ def main():
                     with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"), torch.no_grad():
                         src, nd = x[6].to(dev), n.to(dev)
                         pos = model.path(a.to(dev), src, nd, tok, tm, mask)
+                        if args.oracle_warp:  # x[7], x[8]: the DTW path and whether the item has one
+                            pos = torch.where(x[8].to(dev)[:, None] > 0, x[7].to(dev)[:, :pos.shape[1]].to(pos.dtype), pos)
                     lin = torch.minimum(torch.arange(pos.shape[1], device=dev)[None] * ((src - 1) / (nd - 1).clamp(min=1))[:, None],
                                         (src[:, None] - 1).float())
                     a = read_at(x[5].to(dev), lin + args.warp_gamma * (pos - lin), nd).cpu()
