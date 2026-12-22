@@ -139,7 +139,11 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--clean", action="store_true")
     ap.add_argument("--jump", type=float, default=1.25, help="the training broke if the training or validation loss is this many times that of the "
-                    "check before: back to that check, at most twice, then stop without last.tar (no effect on a training that never jumps)")
+                    "check before, or by --drift or --grow below: back two checks, at most twice, then stop without last.tar (no effect on a training that never breaks)")
+    ap.add_argument("--drift", type=float, default=1.10, help="also broken if the training loss is this many times its lowest so far (43 trainings: at most "
+                    "1.06 in the healthy ones; the validation loss is no use here, it may rise by overfitting)")
+    ap.add_argument("--grow", type=float, default=2.0, help="also broken if the first block's qkv weight is this many times as large as the second block's "
+                    "(healthy trainings: at most 1.3; broken ones 5.8 and 7)")
     args = ap.parse_args()
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -236,7 +240,9 @@ def main():
         model.ae.load_state_dict(ae["ema"])
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, betas=(0.9, 0.99), weight_decay=0.01)
     step, best, latest = 0, float("inf"), os.path.join(args.out, "latest.tar")
+    older = os.path.join(args.out, "older.tar")  # the check before the latest one
     before, rolled = (float("inf"), float("inf")), 0  # training and validation loss at the last good check; times gone back
+    lowest = float("inf")  # training loss
     if os.path.exists(latest):
         ck = torch.load(latest, map_location=dev)
         model.load_state_dict(ck["model"])
@@ -245,6 +251,7 @@ def main():
         ema.load_state_dict(ck["ema"])
         step, best = ck["step"], ck["best"]
         before, rolled = ck.get("before", before), ck.get("rolled", 0)
+        lowest = ck.get("lowest", before[0])
         print(f"resumed at step {step}", flush=True)
     else:
         if args.init:
@@ -274,13 +281,18 @@ def main():
         return args.lr * (0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, (s - args.warmup) / max(1, args.steps - args.warmup)))))
 
     def hold():
-        """The time-step embedding stays as it is from here on. 12-19: when a training broke, it was this part and the first block's scales made
-        from it driving each other up along one direction. From its last good check it broke in four runs of four, and also with half the learning
-        rate, with this part in full precision and without the steepest steps."""
+        """The loop that runs away stays as it is from here on. 12-19: when a training broke, the time-step embedding and the first block's scales drove
+        each other up; holding the embedding alone looked enough over 3,000 steps. 12-23: it is not. Two more trainings then drifted for 15,000 to 20,000
+        steps: the first block's qkv and scale weights reached 5 to 7 times their usual size (attention scores without a limit), the input layers' biases
+        3 to 4 times. So all of that loop is held: embedding, input layers, the first block's scales and qkv."""
         for k, p in model.named_parameters():
-            if k.startswith("t_mlp."):
+            if k.startswith(("t_mlp.", "in_x.", "in_a.", "in_da.", "blocks.0.ada.", "blocks.0.qkv.")):
                 p.requires_grad_(False)
                 p.grad = None
+
+    def grown():
+        """size of the first block's qkv weight against the second block's"""
+        return float(model.blocks[0].qkv.weight.norm() / model.blocks[1].qkv.weight.norm()) if len(model.blocks) > 1 else 1.0
     if rolled:
         hold()
 
@@ -369,18 +381,20 @@ def main():
                 tag = " (best)" if score < best else ""
                 print(f"step {step}/{args.steps}: train {acc / n:.4f}, val " + ", ".join(f"{k} {v:.4f}" for k, v in res.items())
                       + (f", pair {pairs[0] / pairs[1]:.4f}" if pairs[1] else "") + f"{tag}, lr {lr_at(step):.1e}, {n / (time.time() - t0):.1f} it/s", flush=True)
-                if not (acc / n < args.jump * before[0] and score < args.jump * before[1]):  # also true for nan
+                size = grown()
+                if not (acc / n < args.jump * before[0] and score < args.jump * before[1] and acc / n < args.drift * lowest and size < args.grow):  # also true for nan
                     # 12-19: r30u_s1 went from 0.36 to 1.20 in its last 6,000 steps and was saved as if nothing had happened
                     print(f"broken at step {step}: training loss {before[0]:.4f} -> {acc / n:.4f}, val {before[1]:.4f} -> {score:.4f}, "
-                          f"largest gradient {steep:.3g}", flush=True)
+                          f"largest gradient {steep:.3g}, lowest training loss {lowest:.4f}, first qkv {size:.2f} times the second", flush=True)
                     rolled += 1
                     if rolled > 2 or not os.path.exists(latest):
                         raise SystemExit("training broke and was stopped; no last.tar")
-                    ck = torch.load(latest, map_location=dev)
+                    ck = torch.load(older if os.path.exists(older) else latest, map_location=dev)
                     model.load_state_dict(ck["model"])
                     opt.load_state_dict(ck["optim"])
                     ema.load_state_dict(ck["ema"])
-                    step = ck["step"]
+                    step, before = ck["step"], ck.get("before", before)
+                    lowest = ck.get("lowest", before[0])
                     ck["rolled"] = rolled  # counted also after a restart
                     torch.save(ck, latest + ".tmp")
                     os.replace(latest + ".tmp", latest)
@@ -391,13 +405,15 @@ def main():
                     t0, acc, n, steep, pairs[:] = time.time(), 0.0, 0, 0.0, [0.0, 0]
                     model.train()
                     continue
-                before = (acc / n, score)
+                before, lowest = (acc / n, score), min(lowest, acc / n)
                 meta = dict(conf=conf, args=vars(args), step=step, val=res, rolled=rolled)
                 if score < best:
                     best = score
                     torch.save(dict(ema=ema.state_dict(), **meta), os.path.join(args.out, "best.tar"))
-                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, before=before, **meta),
+                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), optim=opt.state_dict(), best=best, before=before, lowest=lowest, **meta),
                            latest + ".tmp")
+                if os.path.exists(latest):
+                    os.replace(latest, older)
                 os.replace(latest + ".tmp", latest)
                 t0, acc, n, steep, pairs[:] = time.time(), 0.0, 0, 0.0, [0.0, 0]
                 model.train()
@@ -405,7 +421,9 @@ def main():
                 break
     torch.save(dict(ema=ema.state_dict(), conf=conf, args=vars(args), step=step, rolled=rolled), os.path.join(args.out, "last.tar"))
     if args.clean:
-        os.remove(latest)
+        for f in (latest, older):
+            if os.path.exists(f):
+                os.remove(f)
     print("training done", flush=True)
 
 
