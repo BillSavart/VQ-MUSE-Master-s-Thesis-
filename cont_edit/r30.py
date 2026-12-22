@@ -297,14 +297,15 @@ class R30Editor(nn.Module):
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
-                 place=0.0, rhythm=0.0, local_layers=0):
+                 place=0.0, rhythm=0.0, local_layers=0, qk_norm=False):
         """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
         place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
         channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say.
         rhythm > 0 (the weight of its loss): three more channels say how fast B moves relative to A (twice per token) and how
         much further through its motion it is. They are only generated along, the output does not use them.
         local_layers: self attention of the first layers reads only the nearest 3, 5, 7, ... tokens, as in "On Inductive
-        Biases That Enable Generalization in Diffusion Transformers" (NeurIPS 2025): less learning by heart from ~10^4 items."""
+        Biases That Enable Generalization in Diffusion Transformers" (NeurIPS 2025): less learning by heart from ~10^4 items.
+        qk_norm: bounded self-attention scores (model.py's Block), against trainings that break in the first block."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         self.local_layers = local_layers
@@ -315,7 +316,7 @@ class R30Editor(nn.Module):
         self.t_mlp = nn.Sequential(nn.Linear(d_model, d_model), nn.SiLU(), nn.Linear(d_model, d_model))
         self.text_proj = nn.Linear(text_dim, d_model)
         self.null_text = nn.Parameter(torch.zeros(1, 1, d_model))
-        self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout) for _ in range(layers))
+        self.blocks = nn.ModuleList(Block(d_model, heads, ff, dropout, qk_norm) for _ in range(layers))
         self.norm = nn.LayerNorm(d_model, elementwise_affine=False)
         self.out = nn.Linear(d_model, self.flow_dims)
         nn.init.zeros_(self.out.weight)

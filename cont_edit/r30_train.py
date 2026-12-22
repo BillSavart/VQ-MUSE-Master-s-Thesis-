@@ -101,6 +101,7 @@ def main():
     ap.add_argument("--place", type=float, default=0.0, help="weight of three more channels: where B is relative to A (0 = none)")
     ap.add_argument("--rhythm", type=float, default=0.0, help="weight of three more channels: how fast B moves relative to A (0 = none)")
     ap.add_argument("--local-layers", type=int, default=0, help="the first n layers read only the nearest 3, 5, 7, ... tokens")
+    ap.add_argument("--qk-norm", action="store_true", help="queries and keys of the self attention at unit size: scores cannot grow without a limit")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
     ap.add_argument("--group-cap", type=int, default=0, help="at most this many items of a group per epoch (0 = all)")
@@ -230,6 +231,8 @@ def main():
         conf["rhythm"] = args.rhythm
     if args.local_layers:
         conf["local_layers"] = args.local_layers
+    if args.qk_norm:
+        conf["qk_norm"] = True
     if args.warp_head:
         conf["warp_layers"] = args.warp_head
     if args.ae:

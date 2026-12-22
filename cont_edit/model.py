@@ -111,11 +111,14 @@ def timestep_embedding(t, dim):
 
 
 class Block(nn.Module):
-    """Self attention (RoPE) + cross attention to the text + feed-forward, each with adaLN-zero from the time step."""
+    """Self attention (RoPE) + cross attention to the text + feed-forward, each with adaLN-zero from the time step.
+    qk_norm: queries and keys of the self attention are scaled to unit size per head (times one learned gain per channel),
+    so that its scores stay bounded however large the qkv weight or the scales in front of it become."""
 
-    def __init__(self, d, heads, ff, dropout):
+    def __init__(self, d, heads, ff, dropout, qk_norm=False):
         super().__init__()
         self.heads = heads
+        self.gain_q, self.gain_k = (nn.Parameter(torch.ones(heads, 1, d // heads)) if qk_norm else None for _ in range(2))
         self.n1, self.n2, self.n3 = (nn.LayerNorm(d, elementwise_affine=False) for _ in range(3))
         self.qkv = nn.Linear(d, 3 * d)
         self.proj = nn.Linear(d, d)
@@ -133,10 +136,17 @@ class Block(nn.Module):
         n, t, d = x.shape
         return x.view(n, t, self.heads, d // self.heads).transpose(1, 2)
 
+    @staticmethod
+    def _unit(x, gain):
+        y = x.float()
+        return (y * (y ** 2).mean(-1, keepdim=True).add(1e-6).rsqrt() * gain).type_as(x)
+
     def forward(self, x, temb, pos, key_mask, text, text_mask):
         s1, b1, g1, s2, b2, g2, s3, b3, g3 = self.ada(temb)[:, None].chunk(9, -1)
         h = self.n1(x) * (1 + s1) + b1
         q, k, v = (self._split(u) for u in self.qkv(h).chunk(3, -1))
+        if self.gain_q is not None:
+            q, k = self._unit(q, self.gain_q), self._unit(k, self.gain_k)
         q, k = rope(q, pos), rope(k, pos)
         # 12-12: bool, so padded steps are hidden (a float 0/1 mask would only be added to the scores)
         # a mask (N, T, T) says for each step which steps it may read
