@@ -100,6 +100,23 @@ def read_at(a, pos, frames):
     return torch.gather(y, 1, last[..., None].expand(-1, -1, c))
 
 
+def time_shift(pos, src_len, frames, patch):
+    """what reading A along `pos` (N, T) did to its timing, one row per token (N, T / patch, 2): how far the frame read is from
+    where a uniform stretch would read (tenths of A's length, positive = later in A), and the log of the local speed (frames of
+    A per frame of the output, limited to 1/8 .. 8). Both 0 where A is read as it was recorded. As in EventRetime (arXiv
+    2612.32385), which adds the displacement and "outside the source" to its tokens; our paths never leave A."""
+    with torch.no_grad(), torch.autocast(pos.device.type, enabled=False):
+        pos, end, last = pos.float(), (src_len[:, None] - 1).float().clamp(min=1), (frames[:, None] - 1).float().clamp(min=1)
+        at = torch.arange(pos.shape[1], device=pos.device)[None].float()
+        late = (pos - torch.minimum(at / last, torch.ones_like(at)) * end) / end * 10
+        ok = (at[:, :-1] < last).float()
+        both = lambda v: nn.functional.pad(v, (1, 0)) + nn.functional.pad(v, (0, 1))  # noqa: E731
+        speed = (both((pos[:, 1:] - pos[:, :-1]) * ok) / both(ok).clamp(min=1)).clamp(1 / 8, 8).log()
+        on = (at < frames[:, None]).float()
+        mean = lambda v: (v * on).unflatten(1, (-1, patch)).sum(-1) / on.unflatten(1, (-1, patch)).sum(-1).clamp(min=1)  # noqa: E731
+        return torch.stack([mean(late), mean(speed)], -1)
+
+
 def route(x):
     """(..., T, 269) features -> place on the floor (..., T, 2) and heading (..., T), both from 0 at the first frame"""
     cum = lambda v: nn.functional.pad(torch.cumsum(v[..., :-1], -1), (1, 0))  # noqa: E731
@@ -297,7 +314,7 @@ class R30Editor(nn.Module):
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
-                 place=0.0, rhythm=0.0, local_layers=0, qk_norm=False):
+                 place=0.0, rhythm=0.0, local_layers=0, qk_norm=False, shift=False):
         """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
         place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
         channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say.
@@ -305,7 +322,8 @@ class R30Editor(nn.Module):
         much further through its motion it is. They are only generated along, the output does not use them.
         local_layers: self attention of the first layers reads only the nearest 3, 5, 7, ... tokens, as in "On Inductive
         Biases That Enable Generalization in Diffusion Transformers" (NeurIPS 2025): less learning by heart from ~10^4 items.
-        qk_norm: bounded self-attention scores (model.py's Block), against trainings that break in the first block."""
+        qk_norm: bounded self-attention scores (model.py's Block), against trainings that break in the first block.
+        shift: the network is also told how reading A along the timing head's path moved it in time (time_shift)."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         self.local_layers = local_layers
@@ -337,6 +355,11 @@ class R30Editor(nn.Module):
                 raise ValueError("rhythm needs an even patch")
             self.register_buffer("rhythm_std", torch.ones(3))
         self.warp = WarpHead(token, d_model, warp_layers, heads, ff, dropout) if warp_layers > 0 else None
+        self.in_shift = None
+        if shift:
+            if self.warp is None:
+                raise ValueError("shift needs the timing head")
+            self.in_shift = nn.Parameter(torch.zeros(2, d_model))  # from zero and without random numbers: starts as the same network
 
     # ---------------------------------------------------------------- features <-> tokens
     def tokens(self, x):
@@ -494,8 +517,14 @@ class R30Editor(nn.Module):
         with torch.autocast(a.device.type, enabled=False):
             return self.tokens((a.float() - self.mean) / self.std)
 
-    def prepare(self, a, mask, za=None):
-        """A's part of the input: normalized frames, and the same in the change's directions; za: code(a, mask) if known"""
+    def prepare(self, a, mask, za=None, shift=None):
+        """A's part of the input: normalized frames, and the same in the change's directions; za: code(a, mask) if known;
+        shift: time_shift() of the path that A was read along, for a network that is told"""
+        if (shift is None) != (self.in_shift is None):
+            raise ValueError("this network needs the time shift of A" if shift is None else "this network does not read a time shift")
+        return self._prepare(a, mask, za) + (() if shift is None else (shift,))
+
+    def _prepare(self, a, mask, za):
         z = self.frames_of(a)
         with torch.autocast(a.device.type, enabled=False):
             if self.ae is None:
@@ -505,6 +534,8 @@ class R30Editor(nn.Module):
     def net(self, x_t, cond, t, text, text_mask, mask):
         s = (t ** 2 + (1 - t) ** 2).sqrt()[:, None, None]
         h = self.in_x(x_t / s) + self.in_a(cond[0]) + self.in_da(cond[1])
+        if self.in_shift is not None:
+            h = h + cond[2].to(h.dtype) @ self.in_shift.to(h.dtype)
         temb = self.t_mlp(timestep_embedding(t, h.shape[-1]))
         pos = torch.arange(h.shape[1], device=h.device)
         far = (pos[:, None] - pos[None]).abs() if self.local_layers else None
@@ -520,7 +551,7 @@ class R30Editor(nn.Module):
         s2 = (t ** 2 + (1 - t) ** 2)[:, None, None]
         return (2 * t[:, None, None] - 1) / s2 * x_t + self.net(x_t, cond, t, text, text_mask, mask).float() / s2.sqrt()
 
-    def loss(self, a, b, tok, tmask, mask, per_item=False, neg=None, tau=0.1):
+    def loss(self, a, b, tok, tmask, mask, per_item=False, neg=None, tau=0.1, shift=None):
         """neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
         2611.32549): the same noisy change must be explained better by its own instruction than by the other one,
         softplus((e+ - e-) / (tau e+)), so that the network has to read which edit is asked for"""
@@ -537,7 +568,7 @@ class R30Editor(nn.Module):
             left = tmask.bool() & (torch.rand(tmask.shape, device=tmask.device) >= self.word_drop)
             tmask = torch.where(left.any(1, keepdim=True), left, tmask.bool())
         text, tm = self.encode_text(tok, tmask, drop)
-        cond, n, rows = self.prepare(a, mask, za), len(a), None
+        cond, n, rows = self.prepare(a, mask, za, shift), len(a), None
         w = self.dir_std ** (2 * self.dir_power)
         if neg is not None:
             use = ~drop[neg[0]]
@@ -569,11 +600,11 @@ class R30Editor(nn.Module):
         return err.sum() / mask.sum().clamp(min=1)
 
     @torch.no_grad()
-    def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None, scales=None):
+    def sample(self, a, tok, tmask, mask, steps=10, cfg=2.0, generator=None, scales=None, shift=None):
         """-> the change (N, T, 269) in feature units; scales: a list of them instead, the flow's variable multiplied by each
         of these before it is decoded (with an auto-encoder not the same as scaling the decoded change: that averages the
         output with A frame by frame, two rhythms at once)"""
-        n, cond = len(a), self.prepare(a, mask)
+        n, cond = len(a), self.prepare(a, mask, shift=shift)
         x = torch.randn(n, a.shape[1] // self.patch, self.flow_dims, device=a.device, generator=generator)
         yes = torch.ones(n, dtype=torch.bool, device=a.device)
         tc, mc = self.encode_text(tok, tmask)

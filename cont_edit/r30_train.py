@@ -23,7 +23,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import Both, Described, EditPairs, R30Editor, Store, TextBank, collate, read_at  # noqa: E402
+from cont_edit.r30 import Both, Described, EditPairs, R30Editor, Store, TextBank, collate, read_at, time_shift  # noqa: E402
 from cont_edit.r30_combos import Combos  # noqa: E402
 from cont_edit.r30_join import Joined, choose  # noqa: E402
 from cont_edit.r30_words import Wide  # noqa: E402
@@ -101,6 +101,7 @@ def main():
     ap.add_argument("--place", type=float, default=0.0, help="weight of three more channels: where B is relative to A (0 = none)")
     ap.add_argument("--rhythm", type=float, default=0.0, help="weight of three more channels: how fast B moves relative to A (0 = none)")
     ap.add_argument("--local-layers", type=int, default=0, help="the first n layers read only the nearest 3, 5, 7, ... tokens")
+    ap.add_argument("--shift", action="store_true", help="tell the network how reading A along the timing path moved it in time (needs --warp-head)")
     ap.add_argument("--qk-norm", action="store_true", help="queries and keys of the self attention at unit size: scores cannot grow without a limit")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
@@ -235,6 +236,8 @@ def main():
         conf["qk_norm"] = True
     if args.warp_head:
         conf["warp_layers"] = args.warp_head
+    if args.shift:
+        conf["shift"] = True
     if args.ae:
         ae = torch.load(args.ae, map_location=dev)
         conf.update(ae=ae["conf"], ae_plain=args.ae_plain)
@@ -259,7 +262,7 @@ def main():
     else:
         if args.init:
             lost = model.load_state_dict(torch.load(args.init, map_location=dev)["ema"], strict=False)
-            if lost.unexpected_keys or any(not k.startswith("warp.") for k in lost.missing_keys):  # a new timing head is fine
+            if lost.unexpected_keys or any(not k.startswith(("warp.", "in_shift")) for k in lost.missing_keys):  # a new timing head is fine
                 raise SystemExit(f"--init does not fit: {lost}")
         elif args.stats:
             have = torch.load(args.stats, map_location=dev)["ema"]
@@ -289,7 +292,7 @@ def main():
         steps: the first block's qkv and scale weights reached 5 to 7 times their usual size (attention scores without a limit), the input layers' biases
         3 to 4 times. So all of that loop is held: embedding, input layers, the first block's scales and qkv."""
         for k, p in model.named_parameters():
-            if k.startswith(("t_mlp.", "in_x.", "in_a.", "in_da.", "blocks.0.ada.", "blocks.0.qkv.")):
+            if k.startswith(("t_mlp.", "in_x.", "in_a.", "in_da.", "in_shift", "blocks.0.ada.", "blocks.0.qkv.")):
                 p.requires_grad_(False)
                 p.grad = None
 
@@ -330,8 +333,8 @@ def main():
             cap, other = [c[0] for c in cap], [c[1] for c in cap]
             neg = wrong(cap, other)
 
-        def total(a):
-            res = net.loss(a, b, *text, mask, neg=neg)
+        def total(a, shift=None):
+            res = net.loss(a, b, *text, mask, neg=neg, shift=shift)
             if neg is None:
                 return res
             pairs[0], pairs[1] = pairs[0] + float(res[1]), pairs[1] + 1
@@ -349,8 +352,10 @@ def main():
             with torch.no_grad():
                 mine = ema.path(a, src, n, *text, mask)
                 take = torch.rand(len(a), device=dev) < own
-                read = read_at(raw, torch.where(take[:, None], mine, true), n)
-            return total(read) + args.warp_weight * wl
+                at = torch.where(take[:, None], mine, true)
+                read = read_at(raw, at, n)
+                shift = time_shift(at, src, n, args.patch) if net.in_shift is not None else None
+            return total(read, shift) + args.warp_weight * wl
 
     every = args.epoch_steps or len(batches)
     t0, acc, n, steep = time.time(), 0.0, 0, 0.0

@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import DIM, EditPairs, R30Editor, Store, TextBank, collate, finish, read_at  # noqa: E402
+from cont_edit.r30 import DIM, EditPairs, R30Editor, Store, TextBank, collate, finish, read_at, time_shift  # noqa: E402
 from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
@@ -87,7 +87,8 @@ def main():
                 cap, a, _, m, n = x[:5]
                 mask = (torch.arange(a.shape[1] // model.patch)[None] < (m // model.patch)[:, None]).float().to(dev)
                 tok, tm = bank(cap)
-                if model.warp is not None and args.warp_gamma != 0:
+                shift = None
+                if model.warp is not None and (args.warp_gamma != 0 or model.in_shift is not None):
                     with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"), torch.no_grad():
                         src, nd = x[6].to(dev), n.to(dev)
                         pos = model.path(a.to(dev), src, nd, tok, tm, mask)
@@ -95,10 +96,13 @@ def main():
                             pos = torch.where(x[8].to(dev)[:, None] > 0, x[7].to(dev)[:, :pos.shape[1]].to(pos.dtype), pos)
                     lin = torch.minimum(torch.arange(pos.shape[1], device=dev)[None] * ((src - 1) / (nd - 1).clamp(min=1))[:, None],
                                         (src[:, None] - 1).float())
-                    a = read_at(x[5].to(dev), lin + args.warp_gamma * (pos - lin), nd).cpu()
+                    pos = lin + args.warp_gamma * (pos - lin)
+                    a = read_at(x[5].to(dev), pos, nd).cpu()
+                    if model.in_shift is not None:
+                        shift = time_shift(pos, src, nd, model.patch)
                 with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
                     scales = sts if args.strength_in == "latent" else [1.0]
-                    ch = [model.sample(a.to(dev), tok, tm, mask, args.steps, c, gen, scales) for _ in range(args.average)]
+                    ch = [model.sample(a.to(dev), tok, tm, mask, args.steps, c, gen, scales, shift) for _ in range(args.average)]
                 ch = [(sum(x) / args.average).float().cpu().numpy() for x in zip(*ch)]
                 for j, i in enumerate(idx):
                     t = int(n[j])

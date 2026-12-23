@@ -22,7 +22,7 @@ import torch
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
-from cont_edit.r30 import GROUPS, R30Editor, Store, TextBank, captions_of, collate, finish, pad_to, read_at, stretch  # noqa: E402
+from cont_edit.r30 import GROUPS, R30Editor, Store, TextBank, captions_of, collate, finish, pad_to, read_at, stretch, time_shift  # noqa: E402
 from cont_edit.r30_join import KINDS, NEW_WORDS, build, choose, measured, sentence  # noqa: E402
 from cont_edit.r30_words import HELD_OUT, fill  # noqa: E402
 
@@ -99,10 +99,14 @@ def main():
             cap, a, _, m, n, raw, src, _, _ = collate(rows_)
             mask = (torch.arange(a.shape[1] // p)[None] < (m // p)[:, None]).float().to(dev)
             text, a, nd, src = bank(cap), a.to(dev), n.to(dev), src.to(dev)
+            shift = None
             with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"), torch.no_grad():
                 if model.warp is not None:
-                    a = read_at(raw.to(dev), model.path(a, src, nd, *text, mask).float(), nd)
-                ch = model.sample(a, *text, mask, args.steps, args.cfg, gen, [1.0])[0].float().cpu().numpy()
+                    pos = model.path(a, src, nd, *text, mask).float()
+                    a = read_at(raw.to(dev), pos, nd)
+                    if model.in_shift is not None:
+                        shift = time_shift(pos, src, nd, model.patch)
+                ch = model.sample(a, *text, mask, args.steps, args.cfg, gen, [1.0], shift)[0].float().cpu().numpy()
             a = a.float().cpu().numpy()
             for j, k in enumerate(idx):
                 name, r, _, raw_a, goal, cut = items[k]
