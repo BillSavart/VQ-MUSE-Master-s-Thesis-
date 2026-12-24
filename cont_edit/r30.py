@@ -319,7 +319,7 @@ class R30Editor(nn.Module):
 
     def __init__(self, patch=4, dims=256, d_model=512, layers=8, heads=8, ff=2048, text_dim=1024, dropout=0.1,
                  text_drop=0.1, dir_power=0.5, warp_layers=0, ae=None, ae_plain=False,
-                 place=0.0, rhythm=0.0, local_layers=0, qk_norm=False, shift=False):
+                 place=0.0, rhythm=0.0, local_layers=0, qk_norm=False, shift=False, whole=False):
         """ae: settings of an auto-encoder (ae30.py) -> the change is taken in its latent space.
         place > 0 (the weight of its loss): three more channels say where B is relative to A (place and heading). The other
         channels only say how far each step goes, so that small errors add up and "stay on A's route" is hard to say.
@@ -328,7 +328,8 @@ class R30Editor(nn.Module):
         local_layers: self attention of the first layers reads only the nearest 3, 5, 7, ... tokens, as in "On Inductive
         Biases That Enable Generalization in Diffusion Transformers" (NeurIPS 2025): less learning by heart from ~10^4 items.
         qk_norm: bounded self-attention scores (model.py's Block), against trainings that break in the first block.
-        shift: the network is also told how reading A along the timing head's path moved it in time (time_shift)."""
+        shift: the network is also told how reading A along the timing head's path moved it in time (time_shift).
+        whole (ablation, needs ae and ae_plain): the flow makes B's latent itself, not its difference from A's; A is only a condition."""
         super().__init__()
         self.patch, self.dims, self.text_drop, self.dir_power = patch, dims, text_drop, dir_power
         self.local_layers = local_layers
@@ -348,7 +349,9 @@ class R30Editor(nn.Module):
         self.register_buffer("mean", torch.zeros(DIM))
         self.register_buffer("std", torch.ones(DIM))
         self.ae = Auto30(**ae).requires_grad_(False) if ae else None
-        self.ae_plain = ae_plain
+        self.ae_plain, self.whole = ae_plain, whole
+        if whole and not (ae and ae_plain):
+            raise ValueError("whole needs an auto-encoder and ae_plain")
         if ae and self.ae.patch != patch:
             raise ValueError("patch must be the auto-encoder's")
         self.register_buffer("basis", torch.eye(ae["latent"] if ae else token)[:, :dims].clone())
@@ -389,7 +392,8 @@ class R30Editor(nn.Module):
             c, m, e = 0, 0, 0.0
             for a, b, ns in batches:
                 n = (torch.ceil(ns / self.patch) * self.patch).to(dev)
-                d = (self.ae.encode(b.to(dev), n) - self.ae.encode(a.to(dev), n)).cpu()
+                d = self.ae.encode(b.to(dev), n)
+                d = (d if self.whole else d - self.ae.encode(a.to(dev), n)).cpu()
                 d = d[torch.arange(d.shape[1])[None] < torch.ceil(ns[:, None] / self.patch)].double()
                 c, m, e = c + d.T @ d, m + len(d), e + float((d ** 2).sum())
             return self._directions(c / m)
@@ -469,7 +473,7 @@ class R30Editor(nn.Module):
             return self.to_x(b - a)
         za = self.code(a, mask) if za is None else za
         with torch.no_grad(), torch.autocast(a.device.type, enabled=False):
-            return (self.code(b, mask) - za) @ self.basis / self.dir_std
+            return (self.code(b, mask) - (0 if self.whole else za)) @ self.basis / self.dir_std
 
     def change_of(self, a, x, mask):
         """the flow's variable -> the change of A in feature units. Whatever the auto-encoder loses of A stays A's, or with
@@ -481,7 +485,8 @@ class R30Editor(nn.Module):
             # the decoder looks past the end: always show it the last token 12 times more, whatever the batch's length
             more = lambda v: self.ae.hold(nn.functional.pad(v, (0, 0, 0, 12)), n)  # noqa: E731
             z = more(self.ae.encode(a, n * self.patch))
-            y = self.ae.decode(z + more((x.float() * self.dir_std) @ self.basis.T))[:, :T]
+            new = more((x.float() * self.dir_std) @ self.basis.T)
+            y = self.ae.decode(new if self.whole else z + new)[:, :T]
             return y - (a if self.ae_plain else self.ae.decode(z)[:, :T])
 
     def to_change(self, x):

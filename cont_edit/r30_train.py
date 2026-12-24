@@ -104,6 +104,7 @@ def main():
     ap.add_argument("--rhythm", type=float, default=0.0, help="weight of three more channels: how fast B moves relative to A (0 = none)")
     ap.add_argument("--local-layers", type=int, default=0, help="the first n layers read only the nearest 3, 5, 7, ... tokens")
     ap.add_argument("--shift", action="store_true", help="tell the network how reading A along the timing path moved it in time (needs --warp-head)")
+    ap.add_argument("--whole", action="store_true", help="ablation: make B's latent itself, not its difference from A's (needs --ae and --ae-plain)")
     ap.add_argument("--qk-norm", action="store_true", help="queries and keys of the self attention at unit size: scores cannot grow without a limit")
     ap.add_argument("--repeat", action="append", default=[])
     ap.add_argument("--groups", help="json lines {id, group}; ids without one are their own group")
@@ -244,6 +245,8 @@ def main():
         conf["rhythm"] = args.rhythm
     if args.local_layers:
         conf["local_layers"] = args.local_layers
+    if args.whole:
+        conf["whole"] = True
     if args.qk_norm:
         conf["qk_norm"] = True
     if args.warp_head:
