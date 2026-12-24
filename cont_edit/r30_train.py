@@ -94,6 +94,8 @@ def main():
                     "(r30_join.py); one in six from MotionFix if --train has it. Needs a longer --text-len")
     ap.add_argument("--joined-wide", action="store_true", help="their instructions in several hundred wordings (r30_words.py), not in four or five")
     ap.add_argument("--combos", help="folder with clips.jsonl and forms.json: also train on any two movements that one performer recorded (r30_combos.py)")
+    ap.add_argument("--combos-near", help="json {movement: [movements close enough to it]}: only those are paired (r30_combos.py near)")
+    ap.add_argument("--combos-people", action="store_true", help="the combinations' instructions take the forms of MotionFix's sentences, as often as there")
     ap.add_argument("--combos-per-clip", type=int, default=2, help="items per epoch with the same target recording")
     ap.add_argument("--stats", help="take the data statistics (mean, scales, change directions) of this checkpoint")
     ap.add_argument("--ae", help="checkpoint of ae30_train.py: edit in its latent space (--patch must be its stride)")
@@ -198,7 +200,12 @@ def main():
             forms = json.load(f)
         held = {c for v in vals.values() if hasattr(v.store, "pairs") for i in v.ids if i in v.store.pairs for c in v.store.pairs[i]}
         assert not held & {x["clip"] for x in rows}, "a validation clip among the combinations"
-        more = Combos(store, rows, forms, args.patch, args.combos_per_clip, seed=4, timing=bool(args.warp_head), negatives=args.pair > 0)
+        near = None
+        if args.combos_near:
+            with open(args.combos_near) as f:
+                near = {m: set(v) for m, v in json.load(f).items()}
+        more = Combos(store, rows, forms, args.patch, args.combos_per_clip, seed=4, timing=bool(args.warp_head), negatives=args.pair > 0, near=near,
+                      people=args.combos_people)
         print(f"combinations: {len(more)} items per epoch, {len({(k, m) for k, (_, _, s) in enumerate(more.rows) for m, _ in s})} item and source "
               f"movement choices, {len(more.captions())} instructions", flush=True)
         train = Both([*(train.parts if isinstance(train, Both) else [train]), more])

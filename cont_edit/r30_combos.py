@@ -5,6 +5,8 @@ rows:   {clip, who, move, mirrored}; a pair is always two clips of the same perf
 forms:  {move: [order, phrase in -ing]}
 Every clip is the target of `per_clip` items; each has `choices` source movements, drawn once (their sentences are encoded before the training),
 and takes one of them, and one of its recordings, at random whenever it is drawn.
+near:   {move: [movements it may be paired with]}; without it every other movement of the performer may be the source
+people: the instruction takes one of the forms people use, as often as they do in MotionFix's training set (PEOPLE), instead of one of three forms equally often
 """
 import math
 import random
@@ -33,8 +35,23 @@ SAY = (lambda do, doing: do,
        lambda do, doing: f"Instead of {doing}, {small(do)}")
 
 
+def dont(do):
+    return f"don't {small(do).rstrip('.')}"
+
+
+# share of the form in MotionFix's 10,774 training sentences, and the sentence from B's order, A's order and A's phrase in -ing
+PEOPLE = ((59.9, lambda b, a, doing: b),
+          (14.8, lambda b, a, doing: f"{dont(a).capitalize()}, {small(b)}"),
+          (9.0, lambda b, a, doing: f"{b.rstrip('.')} instead of {doing}."),
+          (7.8, lambda b, a, doing: f"{b.rstrip('.')}, {dont(a)}."),
+          (3.6, lambda b, a, doing: f"{dont(a).capitalize()}, instead {small(b)}"),
+          (2.1, lambda b, a, doing: f"{b.rstrip('.')} instead."),
+          (2.0, lambda b, a, doing: f"Instead of {doing}, {small(b)}"),
+          (1.0, lambda b, a, doing: f"{b.rstrip('.')}, not {doing}."))
+
+
 class Combos(Dataset):
-    def __init__(self, store, rows, forms, patch=4, per_clip=2, choices=4, frames=(30, 600), ratio=3.0, seed=0, timing=False, negatives=False):
+    def __init__(self, store, rows, forms, patch=4, per_clip=2, choices=4, frames=(30, 600), ratio=3.0, seed=0, timing=False, negatives=False, near=None, people=False):
         self.store, self.patch, self.timing, self.negatives, self.ratio, r = store, patch, timing, negatives, ratio, random.Random(seed)
         n = lambda c: store.at[c][2]  # noqa: E731
         rows = [x for x in rows if x["move"] in forms and x["clip"] in store.at and frames[0] <= n(x["clip"]) <= frames[1]]
@@ -44,12 +61,13 @@ class Combos(Dataset):
         self.ids, self.rows = [], []  # rows: (target clip, performer, [(source movement, instruction)])
         for x in sorted(rows, key=lambda x: x["clip"]):
             who, own = (x["who"], x["mirrored"]), forms[x["move"]]
-            others = sorted(m for m, cs in self.by[who].items() if m != x["move"] and forms[m][0] != own[0]
+            others = sorted(m for m, cs in self.by[who].items() if m != x["move"] and forms[m][0] != own[0] and (near is None or m in near.get(x["move"], ()))
                             and any(1 / ratio <= n(c) / n(x["clip"]) <= ratio for c in cs))
             if not others:
                 continue
             for k in range(per_clip):
-                some = [(m, r.choice(SAY)(own[0], forms[m][1])) for m in r.sample(others, min(choices, len(others)))]
+                some = [(m, r.choices([f for _, f in PEOPLE], [w for w, _ in PEOPLE])[0](own[0], *forms[m]) if people else r.choice(SAY)(own[0], forms[m][1]))
+                        for m in r.sample(others, min(choices, len(others)))]
                 self.rows.append((x["clip"], who, [(m, mirror(t)) if x["mirrored"] else (m, t) for m, t in some]))
                 self.ids.append(f"Z{x['clip']}#{k}")
 
