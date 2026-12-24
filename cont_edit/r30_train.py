@@ -112,6 +112,9 @@ def main():
     ap.add_argument("--velocity-loss", action="store_true", help="plain velocity error instead of the unit-variance target's")
     ap.add_argument("--own-warp", type=float, default=0.5, help="share of items whose A is read along the EMA head's own path")
     ap.add_argument("--pair", type=float, default=0.0, help="weight of the pair loss against wrong instructions (0 = off)")
+    ap.add_argument("--teacher", help="checkpoint of a trained editor (same --ae): on every item also stay close to its answer to the first line of the "
+                    "item's file, whatever line this network reads; its data statistics are taken too")
+    ap.add_argument("--teacher-weight", type=float, default=1.0)
     ap.add_argument("--pair-frac", type=float, default=1 / 3, help="at most this share of a batch gets a wrong instruction")
     ap.add_argument("--pair-inbatch", action="store_true", help="items without another edit of the same A take another item's "
                     "instruction; items with one are picked first")
@@ -151,12 +154,14 @@ def main():
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     dev = torch.device(args.device)
+    if args.teacher and (args.pair or args.described or args.joined or args.combos or args.init or args.velocity_loss):
+        raise SystemExit("--teacher works with plain edits only")
     os.makedirs(args.out, exist_ok=True)
 
     store = Store(args.store, args.parts.split(","))
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
     train = EditPairs(store, read_ids(args.train), [args.texts, args.more_texts] if args.more_texts else args.texts, args.patch, args.keep_prob, timing=timing,
-                      negatives=args.pair > 0, speed=args.speed_aug)
+                      negatives=args.pair > 0, speed=args.speed_aug, first=bool(args.teacher))
     vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.test_texts or args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
@@ -264,8 +269,8 @@ def main():
             lost = model.load_state_dict(torch.load(args.init, map_location=dev)["ema"], strict=False)
             if lost.unexpected_keys or any(not k.startswith(("warp.", "in_shift")) for k in lost.missing_keys):  # a new timing head is fine
                 raise SystemExit(f"--init does not fit: {lost}")
-        elif args.stats:
-            have = torch.load(args.stats, map_location=dev)["ema"]
+        elif args.stats or args.teacher:
+            have = torch.load(args.teacher or args.stats, map_location=dev)["ema"]
             model.load_state_dict({k: have[k] if k in ("mean", "std", "basis", "dir_std", "place_std", "rhythm_std") or k.startswith("ae.") else v
                                    for k, v in model.state_dict().items()})
         else:
@@ -277,6 +282,19 @@ def main():
             kept = model.fit(few)
             print(f"{args.dims} directions keep {100 * kept:.2f} % of the change's energy", flush=True)
         ema = copy.deepcopy(model)
+    teacher = None
+    if args.teacher:
+        ck = torch.load(args.teacher, map_location=dev)
+        teacher = R30Editor(**ck["conf"]).to(dev)
+        teacher.load_state_dict(ck["ema"])
+        teacher.eval().requires_grad_(False)
+        same = teacher.state_dict()
+        off = [k for k, v in model.state_dict().items() if (k in ("mean", "std", "basis", "dir_std", "place_std", "rhythm_std") or k.startswith("ae."))
+               and not torch.equal(v, same[k])]
+        if off or teacher.dims != model.dims or teacher.patch != model.patch:
+            raise SystemExit(f"the teacher answers in other units: {off}")
+        print(f"teacher at step {ck['step']}, weight {args.teacher_weight}", flush=True)
+        del ck, same
     model.velocity_loss, model.word_drop = args.velocity_loss, args.word_drop
     ema.requires_grad_(False)
     print(f"parameters {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M", flush=True)
@@ -328,13 +346,19 @@ def main():
     def run(net, x, own=1.0):
         """own: share of the items read along the EMA timing head's path, as at test time (the others along the match)"""
         cap, a, b, m, n = x[:5]
-        neg = None
-        if isinstance(cap[0], tuple):
+        neg = teach = None
+        if args.teacher and isinstance(cap[0], tuple):
+            cap, told = [c[0] for c in cap], [c[1] for c in cap]
+            teach = teacher, *bank(told)
+        elif isinstance(cap[0], tuple):
             cap, other = [c[0] for c in cap], [c[1] for c in cap]
             neg = wrong(cap, other)
 
         def total(a, shift=None):
-            res = net.loss(a, b, *text, mask, neg=neg, shift=shift)
+            res = net.loss(a, b, *text, mask, neg=neg, shift=shift, teach=teach)
+            if teach is not None:
+                pairs[0], pairs[1] = pairs[0] + float(res[1]), pairs[1] + 1
+                return res[0] + args.teacher_weight * res[1]
             if neg is None:
                 return res
             pairs[0], pairs[1] = pairs[0] + float(res[1]), pairs[1] + 1

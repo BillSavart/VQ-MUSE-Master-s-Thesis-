@@ -159,12 +159,15 @@ def captions_of(text_dir, i):
 class EditPairs(Dataset):
     """(caption, A at B's length, B, frames), raw feature values, padded at the end to whole patches"""
 
-    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False, speed=0.0):
+    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False, speed=0.0, first=False):
         """negatives: the caption becomes (caption, instruction of another real edit of the same A, or None)
+        first: the caption becomes (caption, the first line of the item's file), for a teacher that reads that line
         timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
         every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)
         speed: > 0: A and B together up to (1 + speed) times slower or faster, drawn anew each time; the edit stays the same"""
-        self.timing, self.speed = timing, speed
+        self.timing, self.speed, self.first = timing, speed, first
+        if first and negatives:
+            raise ValueError("first and negatives use the same place")
         self.store, self.patch, self.keep_prob = store, patch, keep_prob
         self.ids = [i for i in ids if i in store.pairs and min(store.frames(i)) >= min_frames]
         self.text = {i: captions_of(text_dir, i) for i in self.ids}
@@ -202,15 +205,17 @@ class EditPairs(Dataset):
             a, b = (stretch(x, max(2, round(len(x) * s))) for x in (a, b))
         if i in self.length:
             b = np.zeros((self.length[i], DIM), np.float32)
-        caption = random.choice(self.text[i])
+        caption, told = random.choice(self.text[i]), self.text[i][0]
         neg = self.negative(i) if self.same_a is not None else None
         if self.keep_prob > 0 and random.random() < self.keep_prob:
             caption, a, neg = random.choice(KEEP_TEXTS), stretch(a, len(b)), ""  # "": no negative, not even another item's
-            b = a
+            b, told = a, caption
         n = len(b)
         m = int(math.ceil(n / self.patch) * self.patch)
         if self.same_a is not None:
             caption = caption, neg
+        elif self.first:
+            caption = caption, told
         item = caption, pad_to(stretch(a, n), m), pad_to(b, m), n
         if self.timing is None:
             return item
@@ -551,8 +556,10 @@ class R30Editor(nn.Module):
         s2 = (t ** 2 + (1 - t) ** 2)[:, None, None]
         return (2 * t[:, None, None] - 1) / s2 * x_t + self.net(x_t, cond, t, text, text_mask, mask).float() / s2.sqrt()
 
-    def loss(self, a, b, tok, tmask, mask, per_item=False, neg=None, tau=0.1, shift=None):
-        """neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
+    def loss(self, a, b, tok, tmask, mask, per_item=False, neg=None, tau=0.1, shift=None, teach=None):
+        """teach: (another trained network with the same data statistics, tok, tmask) -> also how far this network's answer is from that one's,
+        which reads its own words for the same noisy change (SATO, arXiv 2405.01461, keeps its accuracy this way); without the items whose text is dropped
+        neg: (rows, tok, tmask) of instructions that do not describe the edit -> also the pair loss (MinPair, arXiv
         2611.32549): the same noisy change must be explained better by its own instruction than by the other one,
         softplus((e+ - e-) / (tau e+)), so that the network has to read which edit is asked for"""
         za = self.code(a, mask)
@@ -569,6 +576,11 @@ class R30Editor(nn.Module):
             tmask = torch.where(left.any(1, keepdim=True), left, tmask.bool())
         text, tm = self.encode_text(tok, tmask, drop)
         cond, n, rows = self.prepare(a, mask, za, shift), len(a), None
+        if teach is not None:
+            if neg is not None:
+                raise ValueError("a teacher and wrong instructions together are not supported")
+            with torch.no_grad():
+                known = teach[0].net(x_t, teach[0].prepare(a, mask, za, shift), t, *teach[0].encode_text(*teach[1:]), mask).float()
         w = self.dir_std ** (2 * self.dir_power)
         if neg is not None:
             use = ~drop[neg[0]]
@@ -595,6 +607,10 @@ class R30Editor(nn.Module):
                 pos = each[rows]
                 pair = nn.functional.softplus((pos - each[n:]) / (tau * pos.detach().clamp(min=1e-8))).mean()
             return err[:n].sum() / mask[:n].sum().clamp(min=1), pair
+        if teach is not None:
+            read = mask * ~drop[:, None]
+            far = (((f - known)[..., :self.dims] ** 2 * (w / w.mean())).mean(-1) * read).sum() / read.sum().clamp(min=1)
+            return err.sum() / mask.sum().clamp(min=1), far
         if per_item:
             return err.sum(1) / mask.sum(1).clamp(min=1)
         return err.sum() / mask.sum().clamp(min=1)
