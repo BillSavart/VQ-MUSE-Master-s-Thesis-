@@ -31,11 +31,15 @@ from SnapMogen_model.encode_text import T5TextEncoder  # noqa: E402
 
 
 class Batches:
-    """items of similar length, at most max_items and max_tokens padded tokens, new grouping every epoch"""
+    """items of similar length, at most max_items and max_tokens padded tokens, new grouping every epoch
+    turns: a batch holds (item, how often the item was drawn before) instead of the item, see EditPairs.wording"""
 
-    def __init__(self, frames, patch, max_items, max_tokens, repeat=None, shuffle=True, seed=0, groups=None, cap=0):
+    def __init__(self, frames, patch, max_items, max_tokens, repeat=None, shuffle=True, seed=0, groups=None, cap=0, turns=False):
         self.tok = np.asarray(frames) // patch
-        self.idx = np.repeat(np.arange(len(frames)), repeat if repeat is not None else 1)
+        self.rep = np.broadcast_to(np.asarray(1 if repeat is None else repeat), len(frames))
+        self.idx = np.repeat(np.arange(len(frames)), self.rep)
+        self.copy = np.concatenate([np.arange(n) for n in self.rep]) if turns else None  # which of an item's copies within one epoch
+        self.epoch = 0
         self.max_items, self.max_tokens, self.shuffle, self.rng = max_items, max_tokens, shuffle, random.Random(seed)
         self.members = None
         if cap and groups is not None:
@@ -45,29 +49,35 @@ class Batches:
             self.members, self.cap = [np.asarray(v) for v in by.values()], cap
         self.n = len(self._make(False))
 
-    def _make(self, shuffle):
-        idx, r = self.idx.copy(), np.random.RandomState(self.rng.randrange(2 ** 31) if shuffle else 0)
+    def _make(self, shuffle, epoch=None):
+        pos, r = np.arange(len(self.idx)), np.random.RandomState(self.rng.randrange(2 ** 31) if shuffle else 0)
         if self.members is not None:
-            idx = idx[np.concatenate([v if len(v) <= self.cap else r.choice(v, self.cap, replace=False) for v in self.members])]
+            pos = pos[np.concatenate([v if len(v) <= self.cap else r.choice(v, self.cap, replace=False) for v in self.members])]
         if shuffle:
-            r.shuffle(idx)
-        out, chunk = [], self.max_items * 100 if self.shuffle else len(idx)
-        for s in range(0, len(idx), chunk):
-            part = idx[s:s + chunk]
+            r.shuffle(pos)
+        out, chunk = [], self.max_items * 100 if self.shuffle else len(pos)
+        for s in range(0, len(pos), chunk):
+            part = pos[s:s + chunk]
             cur, longest = [], 0
-            for i in part[np.argsort(self.tok[part], kind="stable")]:
+            for p in part[np.argsort(self.tok[self.idx[part]], kind="stable")]:
+                i = self.idx[p]
                 longest = max(longest, self.tok[i])
                 if cur and (len(cur) >= self.max_items or longest * (len(cur) + 1) > self.max_tokens):
                     out.append(cur)
                     cur, longest = [], self.tok[i]
-                cur.append(int(i))
+                cur.append(int(i) if epoch is None else (int(i), int(epoch * self.rep[i] + self.copy[p])))
             out.append(cur)
         if shuffle:
             self.rng.shuffle(out)
         return out
 
     def __iter__(self):
-        return iter(self._make(self.shuffle))
+        return iter(self._make(self.shuffle)) if self.copy is None else self._turns()
+
+    def _turns(self):
+        """counts a round when its first batch is asked for: a DataLoader with workers calls iter() twice before its first round"""
+        self.epoch += 1
+        yield from self._make(self.shuffle, self.epoch - 1)
 
     def __len__(self):
         return self.n
@@ -140,6 +150,8 @@ def main():
     ap.add_argument("--word-drop", type=float, default=0.0, help="share of an instruction's words hidden in training")
     ap.add_argument("--keep-prob", type=float, default=0.05)
     ap.add_argument("--text-len", type=int, default=48)
+    ap.add_argument("--turns", action="store_true", help="an item takes its wordings in turn, every one once before the first comes again, in a new "
+                    "order each round (default: one drawn at random each time)")
     ap.add_argument("--text-model", default="google/flan-t5-large")
     ap.add_argument("--ema", type=float, default=0.999)
     ap.add_argument("--workers", type=int, default=4)
@@ -159,12 +171,14 @@ def main():
     dev = torch.device(args.device)
     if args.teacher and (args.pair or args.described or args.joined or args.combos or args.init or args.velocity_loss):
         raise SystemExit("--teacher works with plain edits only")
+    if args.turns and (args.described or args.joined or args.combos):
+        raise SystemExit("--turns works with plain edits only")
     os.makedirs(args.out, exist_ok=True)
 
     store = Store(args.store, args.parts.split(","))
     timing = [(w.rsplit("=", 1)[0], float(w.rsplit("=", 1)[1])) for w in args.warp_dir] if args.warp_head else None
     train = EditPairs(store, read_ids(args.train), [args.texts, args.more_texts] if args.more_texts else args.texts, args.patch, args.keep_prob, timing=timing,
-                      negatives=args.pair > 0, speed=args.speed_aug, first=bool(args.teacher))
+                      negatives=args.pair > 0, speed=args.speed_aug, first=bool(args.teacher), seed=args.seed)
     vals = {v.split("=")[0]: EditPairs(store, read_ids(v.split("=", 1)[1]), args.test_texts or args.texts, args.patch,
                                        timing=None if timing is None else []) for v in args.val}
     for v in vals.values():
@@ -220,7 +234,7 @@ def main():
             of = {r["id"]: r["group"] for r in map(json.loads, f)}
         groups = [of.get(i, i) for i in train.ids]
     batches = Batches([train.frames(k) for k in range(len(train))], args.patch, args.max_items, args.max_tokens, rep,
-                      seed=args.seed, groups=groups, cap=args.group_cap)
+                      seed=args.seed, groups=groups, cap=args.group_cap, turns=args.turns)
     drawn = sum(len(b) for b in batches._make(False))
     print(f"training pairs {len(train)} ({drawn} per epoch, {len(batches)} steps), val "
           + ", ".join(f"{k} {len(v)}" for k, v in vals.items()), flush=True)
@@ -394,6 +408,7 @@ def main():
     every = args.epoch_steps or len(batches)
     t0, acc, n, steep = time.time(), 0.0, 0, 0.0
     model.train()
+    batches.epoch = step // len(batches)  # the turns start with round 0; after a restart they go on about where they were
     while step < args.steps:
         for x in loader:
             for g in opt.param_groups:

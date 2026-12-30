@@ -159,13 +159,14 @@ def captions_of(text_dir, i):
 class EditPairs(Dataset):
     """(caption, A at B's length, B, frames), raw feature values, padded at the end to whole patches"""
 
-    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False, speed=0.0, first=False):
-        """negatives: the caption becomes (caption, instruction of another real edit of the same A, or None)
+    def __init__(self, store, ids, text_dir, patch=4, keep_prob=0.0, min_frames=12, timing=None, negatives=False, speed=0.0, first=False, seed=0):
+        """seed: for the order in which an item takes its wordings in turn (wording)
+        negatives: the caption becomes (caption, instruction of another real edit of the same A, or None)
         first: the caption becomes (caption, the first line of the item's file), for a teacher that reads that line
         timing: None, or a list of (folder of <id>.npy DTW paths in A's frames, 30 fps frames per label frame); then
         every item also has A on its own timeline and the path (uniform and flagged 0 where there is no label)
         speed: > 0: A and B together up to (1 + speed) times slower or faster, drawn anew each time; the edit stays the same"""
-        self.timing, self.speed, self.first = timing, speed, first
+        self.timing, self.speed, self.first, self.seed = timing, speed, first, seed
         if first and negatives:
             raise ValueError("first and negatives use the same place")
         self.store, self.patch, self.keep_prob = store, patch, keep_prob
@@ -196,7 +197,16 @@ class EditPairs(Dataset):
     def __len__(self):
         return len(self.ids)
 
+    def wording(self, i, turn=None):
+        """one of i's wordings: at random, or with turn (how often i was drawn before) each one once per round, in a new order every round"""
+        t = self.text[i]
+        if turn is None:
+            return random.choice(t)
+        done, at = divmod(turn, len(t))
+        return t[random.Random(f"{self.seed}|{i}|{done}").sample(range(len(t)), len(t))[at]]
+
     def __getitem__(self, k):
+        k, turn = k if isinstance(k, tuple) else (k, None)
         i = self.ids[k]
         a, b = self.store.pair(i)
         own = len(a)  # the timing labels count A's frames at its own speed
@@ -205,7 +215,7 @@ class EditPairs(Dataset):
             a, b = (stretch(x, max(2, round(len(x) * s))) for x in (a, b))
         if i in self.length:
             b = np.zeros((self.length[i], DIM), np.float32)
-        caption, told = random.choice(self.text[i]), self.text[i][0]
+        caption, told = self.wording(i, turn), self.text[i][0]
         neg = self.negative(i) if self.same_a is not None else None
         if self.keep_prob > 0 and random.random() < self.keep_prob:
             caption, a, neg = random.choice(KEEP_TEXTS), stretch(a, len(b)), ""  # "": no negative, not even another item's
